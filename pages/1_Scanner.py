@@ -8,6 +8,7 @@ import yfinance as yf
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.metrics import roc_auc_score
 from indices import INDEX_FILES, get_index
+from watchlist_store import load_lists
 
 st.set_page_config(page_title="Swing Screener", layout="wide")
 st.title("🔎 Swing-Trading Screener (NSE/BSE)")
@@ -45,7 +46,7 @@ if source == "Nifty indices":
     st.sidebar.caption(f"{len(start_syms)} unique stocks from {len(picks)} index(es)")
 else:
     saved = {}
-     saved.update(load_lists())    
+    saved.update(load_lists())
     saved.update(st.session_state.get("watchlists", {}))
     if not saved:
         st.sidebar.info("No watchlists yet – create one on the Watchlists page.")
