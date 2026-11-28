@@ -54,9 +54,15 @@ else:
     else:
         names = list(saved.keys())
         pre = st.session_state.get("scan_list")
-        chosen = st.sidebar.selectbox("Watchlist", names,
-                                      index=names.index(pre) if pre in names else 0)
-        start_syms = saved[chosen]
+        default_groups = [pre] if pre in names else names[:1]
+        chosen = st.sidebar.multiselect("Select one or more watchlists", names,
+                                        default=default_groups,
+                                        format_func=lambda n: f"{n} ({len(saved[n])})")
+        start_syms = []
+        for g in chosen:
+            start_syms.extend(saved[g])
+        start_syms = list(dict.fromkeys(start_syms))       # remove duplicates
+        st.sidebar.caption(f"{len(start_syms)} unique stocks from {len(chosen)} watchlist(s)")
 
 tickers_text = st.sidebar.text_area("Symbols (edit if needed)",
                                     ", ".join(start_syms), height=160)
