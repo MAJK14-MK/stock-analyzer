@@ -3,6 +3,7 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 from universe import universe_picker, load_validation, short
+from pick_store import save_picks
 
 st.set_page_config(page_title="Opportunities", layout="wide")
 st.markdown("## 🎯 Market Opportunities")
@@ -26,10 +27,14 @@ top_n = st.sidebar.slider("Show top N per category", 10, 100, 25, 5)
 st.sidebar.header("Validation link")
 only_proven = st.sidebar.checkbox("Show only stocks ✅ Proven for that horizon", False)
 
+st.sidebar.header("Pick Tracker")
+auto_save = st.sidebar.checkbox("Auto-save picks after each scan", True)
+
 vdf, vmeta = load_validation()
 vmap = {}
 if vdf is not None and not vdf.empty:
-    vmap = {(str(s), c): v for s, c, v in zip(vdf["Symbol"], vdf["Category"], vdf["Stock verdict"])}
+    vmap = {(str(s), c): v for s, c, v in
+            zip(vdf["Symbol"], vdf["Category"], vdf["Stock verdict"])}
 
 
 # =====================================================================
@@ -63,7 +68,7 @@ def nifty_stats():
 
 
 # =====================================================================
-# 3. ANALYSIS (rules unchanged – Horizon Validation tests these same rules)
+# 3. ANALYSIS (Horizon Validation tests these same rules)
 # =====================================================================
 def rsi14(c):
     delta = c.diff()
@@ -180,12 +185,13 @@ with st.container(border=True):
         a.caption(f"🔗 Validation linked – Horizon Validation run on {vmeta.get('time', '?')} "
                   f"({vmeta.get('universe', '?')})")
     else:
-        a.caption("🔗 No validation results yet – run Horizon Validation to add the "
+        a.caption("🔗 No validation results yet – run Horizon Validation to fill the "
                   "'Validated' column.")
     run = b.button("▶ Find opportunities", type="primary", disabled=not symbols,
                    use_container_width=True)
 if len(symbols) > 600:
-    st.info("Large universe: first run takes about 5–10 minutes (cached for 6 hours).")
+    st.info("Large universe: the first scan takes about 5–10 minutes. Prices are reused for "
+            "6 hours so a second scan the same evening is fast. Picks are saved separately.")
 
 if run:
     ns = nifty_stats()
@@ -214,11 +220,19 @@ if run:
             except Exception:
                 failed += 1
     bar.empty()
+    res_new = pd.DataFrame(rows)
+    if not res_new.empty:
+        res_new["Validated"] = [vmap.get((s, h), "— not tested")
+                                for s, h in zip(res_new["Symbol"], res_new["Horizon"])]
     st.session_state["opp"] = {
-        "rows": pd.DataFrame(rows), "nifty": ns, "liquid": len(breadth),
+        "rows": res_new, "nifty": ns, "liquid": len(breadth),
         "breadth": float(np.mean(breadth) * 100) if breadth else None,
         "failed": failed, "universe": len(symbols), "label": label,
-        "time": pd.Timestamp.now().strftime("%d-%b-%Y %H:%M")}
+        "time": pd.Timestamp.now().strftime("%d-%b-%Y %H:%M"), "saved": False}
+    if auto_save and not res_new.empty:
+        ok, msg = save_picks(res_new, label)
+        st.session_state["opp"]["saved"] = ok
+        (st.toast if ok else st.warning)(("💾 " if ok else "") + msg)
 
 # =====================================================================
 # 5. RESULTS
@@ -231,9 +245,9 @@ R = st.session_state["opp"]
 res, ns = R["rows"].copy(), R["nifty"]
 
 if ns["above50"] and ns["above200"]:
-    trend = "🟢 Uptrend"
+    trend = "🟢 Up"
 elif not ns["above50"] and not ns["above200"]:
-    trend = "🔴 Downtrend"
+    trend = "🔴 Down"
 else:
     trend = "🟡 Mixed"
 
@@ -253,17 +267,25 @@ if res.empty:
     st.info("No stocks matched today. This is normal on weak or quiet days.")
     st.stop()
 
-res["Validated"] = [vmap.get((s, h), "— not tested") for s, h in zip(res["Symbol"], res["Horizon"])]
+if "Validated" not in res.columns:
+    res["Validated"] = "— not tested"
 if only_proven:
     res = res[res["Validated"] == "✅ Proven"]
+
+s1, s2 = st.columns([3, 1])
+s1.caption("💾 Today's picks are saved to the Pick Tracker." if R.get("saved")
+           else "Picks not saved yet for this scan.")
+if s2.button("💾 Save today's picks", use_container_width=True, disabled=R.get("saved", False)):
+    ok, msg = save_picks(R["rows"], R["label"])
+    st.session_state["opp"]["saved"] = ok
+    (st.success if ok else st.warning)(msg)
 
 COLS = ["Symbol", "Validated", "Strength", "Close ₹", "Chg %", "Entry range ₹", "Stop ₹",
         "T1 ₹", "T2 ₹", "R:R T2", "Risk %", "Qty", "Vol × avg", "Value ₹Cr", "RSI",
         "RS vs Nifty 3M %", "From 52w high %", "Why"]
 CFG = {"Strength": st.column_config.ProgressColumn("Strength", min_value=0, max_value=100,
                                                    format="%d"),
-       "Chg %": st.column_config.NumberColumn(format="%+.2f%%"),
-       "Close ₹": st.column_config.NumberColumn(format="₹%.2f")}
+       "Chg %": st.column_config.NumberColumn(format="%+.2f%%")}
 GUIDE = {
     "⚡ Swing": "Buy next morning inside the entry range; skip if it opens above. Book half at "
                "T1, move stop to entry, exit the rest at T2 or within 10 days.",

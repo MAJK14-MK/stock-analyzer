@@ -1,7 +1,7 @@
 """Shared stock universe + permanently stored validation results.
 
-Used by Opportunities, Horizon Validation and Validation History so all pages
-analyse the same stocks and read the same saved verdicts."""
+Used by Opportunities, Horizon Validation, Validation History and Pick Tracker
+so all pages analyse the same stocks and read the same saved data."""
 import base64
 import io
 from datetime import datetime
@@ -106,11 +106,15 @@ def _gh():
         return None
 
 
+def gh_enabled():
+    return _gh() is not None
+
+
 def _hdr(token):
     return {"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
 
 
-def _gh_put(path, text, message):
+def gh_put(path, text, message):
     cfg = _gh()
     if not cfg:
         return False
@@ -128,7 +132,7 @@ def _gh_put(path, text, message):
         return False
 
 
-def _gh_get(path):
+def gh_get(path):
     cfg = _gh()
     if not cfg:
         return None
@@ -141,14 +145,14 @@ def _gh_get(path):
         j = r.json()
         if j.get("content"):
             return base64.b64decode(j["content"]).decode("utf-8")
-        if j.get("download_url"):                       # large files
+        if j.get("download_url"):
             return requests.get(j["download_url"], headers=_hdr(token), timeout=30).text
     except Exception:
         pass
     return None
 
 
-def _gh_list(folder):
+def gh_list(folder):
     cfg = _gh()
     if not cfg:
         return []
@@ -167,30 +171,29 @@ def _gh_list(folder):
 # Save / load validation results
 # =====================================================================
 def save_validation(df, meta):
-    """Saves latest + dated history copy, locally and on GitHub."""
+    """Saves latest + dated history copy, locally and on GitHub (once per run)."""
     df = df.copy()
     df["Run time"] = meta.get("time", "")
     df["Universe"] = meta.get("universe", "")
     st.session_state["hv_results"] = (df, meta)
-    key = ("hv_saved", meta.get("time"))
-    if st.session_state.get(key):                       # save once per run, not every rerun
+    key = "hv_saved_" + str(meta.get("time"))
+    if st.session_state.get(key):
         return
     text = df.to_csv(index=False)
     stamp = datetime.now().strftime("%Y-%m-%d_%H%M")
     hist_name = f"horizon_{stamp}.csv"
     try:
-        LATEST.parent.mkdir(exist_ok=True)
         HIST_DIR.mkdir(parents=True, exist_ok=True)
         LATEST.write_text(text, encoding="utf-8")
         (HIST_DIR / hist_name).write_text(text, encoding="utf-8")
     except Exception:
         pass
-    ok1 = _gh_put(GH_LATEST, text, f"Validation results {stamp}")
-    ok2 = _gh_put(f"{GH_HIST}/{hist_name}", text, f"Validation history {stamp}")
+    ok1 = gh_put(GH_LATEST, text, f"Validation results {stamp}")
+    ok2 = gh_put(f"{GH_HIST}/{hist_name}", text, f"Validation history {stamp}")
     st.session_state[key] = True
-    load_validation.clear()
+    _load_latest_cached.clear()
     list_history.clear()
-    if _gh():
+    if gh_enabled():
         if ok1 and ok2:
             st.toast("💾 Validation results saved to GitHub")
         else:
@@ -205,7 +208,7 @@ def _meta(df):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def _load_latest_cached():
-    text = _gh_get(GH_LATEST)
+    text = gh_get(GH_LATEST)
     if text:
         try:
             return pd.read_csv(io.StringIO(text), dtype={"Symbol": str})
@@ -226,12 +229,9 @@ def load_validation():
     return df, _meta(df)
 
 
-load_validation.clear = _load_latest_cached.clear
-
-
 @st.cache_data(ttl=600, show_spinner=False)
 def list_history():
-    names = set(_gh_list(GH_HIST))
+    names = set(gh_list(GH_HIST))
     if HIST_DIR.exists():
         names |= {p.name for p in HIST_DIR.glob("horizon_*.csv")}
     return sorted(names, reverse=True)
@@ -242,7 +242,7 @@ def load_history(name):
     p = HIST_DIR / name
     if p.exists():
         return pd.read_csv(p, dtype={"Symbol": str})
-    text = _gh_get(f"{GH_HIST}/{name}")
+    text = gh_get(f"{GH_HIST}/{name}")
     return pd.read_csv(io.StringIO(text), dtype={"Symbol": str}) if text else None
 
 
