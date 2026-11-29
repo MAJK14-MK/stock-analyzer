@@ -1,0 +1,464 @@
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+import yfinance as yf
+from indices import INDEX_FILES, get_index
+from watchlist_store import load_lists
+
+st.set_page_config(page_title="Horizon Validation", layout="wide")
+st.title("🧪 Horizon Validation – Swing · Short-term · Positional")
+st.caption("Replays the Opportunities page rules on every past trading day, with the same "
+           "entries, stops, T1/T2, exits and charges – then compares them with random entries.")
+
+CATS = ["⚡ Swing", "📅 Short-term", "📆 Positional"]
+MAX_HOLD = {"⚡ Swing": 10, "📅 Short-term": 20, "📆 Positional": 63}
+TRADE_VALUE = 100000
+WARMUP = 260
+TCOLS = ["Category", "Symbol", "Signal date", "Entry date", "Exit date", "Entry ₹",
+         "Avg exit ₹", "Days", "Exit reason", "Net %", "Year", "Nifty up"]
+RCOLS = ["Category", "Net %", "Nifty up"]
+
+# =====================================================================
+# 1. SETTINGS
+# =====================================================================
+st.sidebar.header("Stocks to test")
+mode = st.sidebar.radio("Test on", ["Nifty 500", "Selected indices", "My watchlists"])
+base = []
+if mode == "Nifty 500":
+    d0 = get_index("Nifty 500")
+    base = list(d0["Symbol"].astype(str).str.strip()) if not d0.empty else []
+elif mode == "Selected indices":
+    picks = st.sidebar.multiselect("Indices", list(INDEX_FILES), default=["Nifty 100"])
+    for p in picks:
+        d0 = get_index(p)
+        if not d0.empty:
+            base += list(d0["Symbol"].astype(str).str.strip())
+else:
+    wl = load_lists()
+    wl.update(st.session_state.get("watchlists", {}))
+    picks = st.sidebar.multiselect("Watchlists", list(wl), default=list(wl)[:1])
+    for p in picks:
+        base += wl[p]
+
+symbols = tuple(dict.fromkeys(
+    str(s).strip().upper() + ("" if str(s).strip().upper().endswith((".NS", ".BO")) else ".NS")
+    for s in base if str(s).strip()))
+
+st.sidebar.header("Test settings")
+years = st.sidebar.slider("Years to test", 3, 5, 5)
+min_price = st.sidebar.number_input("Min price (₹)", 0, 5000, 50, 10)
+min_value = st.sidebar.number_input("Min avg daily traded value (₹ Cr)", 0.0, 500.0, 5.0, 1.0)
+
+st.caption(f"{len(symbols)} stocks selected · last {years} years · ₹1,00,000 per trade · "
+           "delivery charges included")
+if len(symbols) > 200:
+    st.info("Large test: first run takes roughly 5–15 minutes. Results are cached for 12 hours.")
+
+
+# =====================================================================
+# 2. HELPERS
+# =====================================================================
+def naive(ix):
+    ix = pd.to_datetime(ix)
+    if ix.tz is not None:
+        ix = ix.tz_localize(None)
+    return ix.normalize()
+
+
+def charges(bp, sp, q, extra_order):
+    bv, sv = bp * q, sp * q
+    to = bv + sv
+    br = 40.0 + (20.0 if extra_order else 0.0)
+    exch, sebi = 0.0000297 * to, 0.000001 * to
+    return br + 0.001 * to + 0.00015 * bv + exch + sebi + 0.18 * (br + exch + sebi) + 15.0
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def nifty_close(start):
+    n = yf.download("^NSEI", start=start, auto_adjust=True, progress=False,
+                    multi_level_index=False)
+    s = n["Close"].dropna()
+    s.index = naive(s.index)
+    return s
+
+
+# =====================================================================
+# 3. DAILY SIGNALS (same conditions as the Opportunities page)
+# =====================================================================
+def prepare(d, nifty, min_price, min_value):
+    d = d.dropna(subset=["Open", "High", "Low", "Close"]).copy()
+    d.index = naive(d.index)
+    o, h, l, c = d["Open"], d["High"], d["Low"], d["Close"]
+    v = d["Volume"].fillna(0)
+
+    ema20 = c.ewm(span=20, adjust=False).mean()
+    ema50 = c.ewm(span=50, adjust=False).mean()
+    sma50, sma200 = c.rolling(50).mean(), c.rolling(200).mean()
+    delta = c.diff()
+    ag = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    al = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rsi = 100 - 100 / (1 + ag / al)
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    hist = macd - macd.ewm(span=9, adjust=False).mean()
+    tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
+
+    value20 = (c * v).rolling(20).mean() / 1e7
+    chg1 = c.pct_change()
+    vr = v / v.shift(1).rolling(20).mean()
+    hi20 = h.shift(1).rolling(20).max()
+    hi52 = h.rolling(252).max()
+    cpos = ((c - l) / (h - l).replace(0, np.nan)).fillna(0.5)
+    r63, r126 = c / c.shift(63) - 1, c / c.shift(126) - 1
+    n63 = (nifty / nifty.shift(63) - 1).reindex(d.index).ffill()
+    rs63 = (r63 - n63) * 100
+    n_up = ((nifty > nifty.rolling(200).mean()).astype(float)
+            .reindex(d.index).ffill().fillna(0) > 0.5)
+
+    liquid = (c >= min_price) & (value20 >= min_value)
+    sig = {
+        "⚡ Swing": (liquid & (chg1 >= 0.02) & (vr >= 1.5) & (c > ema20)
+                    & rsi.between(55, 78) & ((c >= hi20) | (cpos >= 0.75))),
+        "📅 Short-term": (liquid & (c > sma50) & (ema20 > ema50) & (sma50 > sma200)
+                         & ((c / ema20 - 1).abs() <= 0.03) & rsi.between(40, 62)
+                         & (hist > hist.shift(1)) & (chg1 > 0)),
+        "📆 Positional": (liquid & (c > sma50) & (sma50 > sma200)
+                         & (sma200 > sma200.shift(21)) & (rs63 > 0) & (r126 > 0)
+                         & (c >= 0.85 * hi52) & rsi.between(50, 72)),
+    }
+
+    per = d.index.to_period("W")
+    week_end = np.append(np.asarray(per[1:] != per[:-1]), True)
+
+    return {"dates": d.index,
+            "o": o.to_numpy(float), "h": h.to_numpy(float),
+            "l": l.to_numpy(float), "c": c.to_numpy(float),
+            "atr": atr.to_numpy(float), "ema50": ema50.to_numpy(float),
+            "sma50": sma50.to_numpy(float), "low10": l.rolling(10).min().to_numpy(float),
+            "week_end": week_end, "liquid": liquid.to_numpy(bool),
+            "n_up": n_up.to_numpy(bool),
+            "sig": {k: s.to_numpy(bool) for k, s in sig.items()}}
+
+
+# =====================================================================
+# 4. TRADE SIMULATOR – half at T1 (stop moves to entry), rest at T2
+# =====================================================================
+def simulate(cat, A, start, sym):
+    o, h, l, c, atr = A["o"], A["h"], A["l"], A["c"], A["atr"]
+    ema50_arr, sma50_arr, week_end = A["ema50"], A["sma50"], A["week_end"]
+    sig, n, out = A["sig"][cat], len(c), []
+    i = start
+    while i < n - 1:
+        if (not sig[i]) or np.isnan(atr[i]) or atr[i] <= 0:
+            i += 1
+            continue
+        ci, at = c[i], atr[i]
+
+        # Stop / targets / entry rule (same as Opportunities page)
+        if cat == "⚡ Swing":
+            stop = max(l[i] - 0.1 * at, ci - 1.5 * at)
+            stop = min(stop, ci - 0.75 * at)
+            k1, k2, hi_r = 1.5, 2.5, ci + 0.5 * at
+        elif cat == "📅 Short-term":
+            stop = max(min(A["low10"][i] - 0.1 * at, ci - 1.5 * at), ci - 2.5 * at)
+            k1, k2, hi_r = 2.0, 3.0, ci + 0.25 * at
+        else:
+            stop = min(ci - 2 * at, max(ci - 3.5 * at, sma50_arr[i] * 0.97))
+            k1, k2, hi_r = 2.0, 3.5, None
+        risk = ci - stop
+        t1, t2 = ci + k1 * risk, ci + k2 * risk
+
+        e, ep = None, None
+        if cat == "⚡ Swing":
+            if o[i + 1] <= hi_r:                       # skip if it opens above the range
+                e, ep = i + 1, o[i + 1]
+        elif cat == "📅 Short-term":
+            for j in range(i + 1, min(i + 4, n)):      # up to 3 days inside the range
+                if o[j] <= hi_r:
+                    e, ep = j, o[j]
+                    break
+                if l[j] <= hi_r:
+                    e, ep = j, hi_r
+                    break
+        else:
+            e, ep = i + 1, o[i + 1]
+
+        if e is None or ep <= stop or ep >= t1:
+            i += 1
+            continue
+
+        stop_cur, rem, t1_hit, realized, reason = stop, 1.0, False, 0.0, None
+        last = min(e + MAX_HOLD[cat] - 1, n - 1)
+        x = e
+        for x in range(e, last + 1):
+            ox, hx, lx, cx = o[x], h[x], l[x], c[x]
+            ema50_now = ema50_arr[x]
+            sma50_now = sma50_arr[x]
+            weekly_close = bool(week_end[x])
+
+            if x > e:                                  # gaps at the open
+                if ox <= stop_cur:
+                    realized += rem * ox
+                    rem = 0.0
+                    reason = "T1 then stop at entry" if t1_hit else "Stop (gap)"
+                    break
+                if ox >= t2:
+                    realized += rem * ox
+                    rem = 0.0
+                    reason = "T2"
+                    break
+            if lx <= stop_cur:                         # stop checked first = conservative
+                realized += rem * stop_cur
+                rem = 0.0
+                reason = "T1 then stop at entry" if t1_hit else "Stop-loss"
+                break
+            if (not t1_hit) and hx >= t1:
+                realized += 0.5 * t1
+                rem, t1_hit = 0.5, True
+                stop_cur = max(stop_cur, ep)
+            if hx >= t2:
+                realized += rem * t2
+                rem = 0.0
+                reason = "T2"
+                break
+            if cat == "📅 Short-term" and cx < ema50_now:
+                realized += rem * cx
+                rem = 0.0
+                reason = "Close below EMA50"
+                break
+            if cat == "📆 Positional" and weekly_close and cx < sma50_now:
+                realized += rem * cx
+                rem = 0.0
+                reason = "Weekly close below 50-DMA"
+                break
+
+        if rem > 0:
+            realized += rem * c[x]
+            reason = "T1 then time exit" if t1_hit else "Time exit"
+
+        q = int(TRADE_VALUE // ep)
+        if q > 0:
+            net = ((realized - ep) * q - charges(ep, realized, q, t1_hit)) / (ep * q) * 100
+            out.append({"Category": cat, "Symbol": sym,
+                        "Signal date": A["dates"][i].date(),
+                        "Entry date": A["dates"][e].date(),
+                        "Exit date": A["dates"][x].date(),
+                        "Entry ₹": round(ep, 2), "Avg exit ₹": round(realized, 2),
+                        "Days": x - e + 1, "Exit reason": reason,
+                        "Net %": round(net, 3), "Year": A["dates"][e].year,
+                        "Nifty up": bool(A["n_up"][i])})
+        i = x + 1
+    return out
+
+
+# =====================================================================
+# 5. RANDOM BENCHMARK – same stocks, same number of trades, same holding days
+# =====================================================================
+def random_entries(cat, A, start, trades, rng):
+    if not trades:
+        return []
+    o, c, n = A["o"], A["c"], len(A["c"])
+    cand = np.where(A["liquid"][start:n - 1])[0] + start
+    if len(cand) == 0:
+        return []
+    holds = [t["Days"] for t in trades]
+    out = []
+    for r in rng.choice(cand, size=len(trades)):
+        e = int(r) + 1
+        x = min(e + int(rng.choice(holds)) - 1, n - 1)
+        ep, xp = o[e], c[x]
+        q = int(TRADE_VALUE // ep) if ep > 0 else 0
+        if q == 0:
+            continue
+        net = ((xp - ep) * q - charges(ep, xp, q, False)) / (ep * q) * 100
+        out.append({"Category": cat, "Net %": net, "Nifty up": bool(A["n_up"][int(r)])})
+    return out
+
+
+# =====================================================================
+# 6. RUN ONE BATCH (cached 12 hours)
+# =====================================================================
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def run_chunk(chunk, start_str, years, min_price, min_value):
+    nifty = nifty_close(start_str)
+    data = yf.download(list(chunk), start=start_str, group_by="ticker", auto_adjust=True,
+                       progress=False, threads=True)
+    rng = np.random.default_rng(42)
+    trades, rand, failed = [], [], 0
+    for t in chunk:
+        try:
+            if isinstance(data.columns, pd.MultiIndex):
+                if t not in data.columns.get_level_values(0):
+                    failed += 1
+                    continue
+                d = data[t]
+            else:
+                d = data
+            d = d.dropna(how="all")
+            if len(d) < WARMUP + 120:
+                failed += 1
+                continue
+            A = prepare(d, nifty, min_price, min_value)
+            cutoff = A["dates"][-1] - pd.DateOffset(years=years)
+            start = max(WARMUP, int(A["dates"].searchsorted(cutoff)))
+            sym = t.replace(".NS", "").replace(".BO", "")
+            for cat in CATS:
+                tr = simulate(cat, A, start, sym)
+                trades.extend(tr)
+                rand.extend(random_entries(cat, A, start, tr, rng))
+        except Exception:
+            failed += 1
+    return trades, rand, failed
+
+
+# =====================================================================
+# 7. METRICS & VERDICT
+# =====================================================================
+def metrics(df):
+    if df.empty:
+        return {"Trades": 0, "Win rate %": None, "Avg net %": None, "Profit factor": None,
+                "Total net %": 0.0, "Max DD (% pts)": None, "Avg days": None}
+    r = df.sort_values("Exit date")["Net %"]
+    w, ls = r[r > 0], r[r <= 0]
+    pf = w.sum() / abs(ls.sum()) if ls.sum() != 0 else float("inf")
+    cum = r.cumsum()
+    return {"Trades": len(r), "Win rate %": round(len(w) / len(r) * 100, 1),
+            "Avg net %": round(r.mean(), 2), "Profit factor": round(pf, 2),
+            "Total net %": round(r.sum(), 1),
+            "Max DD (% pts)": round((cum - cum.cummax()).min(), 1),
+            "Avg days": round(df["Days"].mean(), 1)}
+
+
+def summarise(t, r):
+    m = metrics(t)
+    rand_avg = r["Net %"].mean() if not r.empty else np.nan
+    beats = (m["Avg net %"] is not None and not np.isnan(rand_avg)
+             and m["Avg net %"] > rand_avg)
+
+    if t.empty:
+        good_years, tot_years = 0, 0
+    else:
+        yr = t.groupby("Year")["Net %"].agg(["count", "sum"])
+        yr = yr[yr["count"] >= 10]
+        good_years, tot_years = int((yr["sum"] > 0).sum()), len(yr)
+
+    mu = metrics(t[t["Nifty up"]]) if not t.empty else metrics(t)
+    up_r = r[r["Nifty up"]] if not r.empty else r
+    up_rand = up_r["Net %"].mean() if not up_r.empty else np.nan
+
+    if m["Trades"] < 100:
+        verdict = "⚠️ Not enough trades (<100) – test a larger universe"
+    elif (m["Profit factor"] >= 1.3 and beats and tot_years
+          and good_years / tot_years >= 0.6):
+        verdict = "✅ Use"
+    elif (mu["Trades"] >= 50 and mu["Profit factor"] >= 1.3
+          and not np.isnan(up_rand) and mu["Avg net %"] > up_rand):
+        verdict = "🟡 Use only when Nifty is in an uptrend"
+    else:
+        verdict = "❌ Drop or rework"
+
+    return {**m,
+            "Random avg net %": None if np.isnan(rand_avg) else round(rand_avg, 2),
+            "Beats random": "Yes" if beats else "No",
+            "Profitable years": f"{good_years}/{tot_years}",
+            "Verdict": verdict}
+
+
+# =====================================================================
+# 8. RUN
+# =====================================================================
+if st.button("▶ Run horizon validation", type="primary", disabled=not symbols):
+    start_str = (pd.Timestamp.today() - pd.DateOffset(years=years + 1)).strftime("%Y-%m-%d")
+    chunks = [symbols[i:i + 100] for i in range(0, len(symbols), 100)]
+    all_t, all_r, failed = [], [], 0
+    bar = st.progress(0.0)
+    for k, ch in enumerate(chunks, 1):
+        bar.progress((k - 1) / len(chunks), text=f"Testing batch {k}/{len(chunks)} "
+                                                 f"({len(symbols)} stocks)")
+        try:
+            t_, r_, f_ = run_chunk(ch, start_str, years, float(min_price), float(min_value))
+        except Exception:
+            failed += len(ch)
+            continue
+        all_t.extend(t_)
+        all_r.extend(r_)
+        failed += f_
+    bar.empty()
+    st.session_state["hv"] = {
+        "T": pd.DataFrame(all_t, columns=TCOLS), "R": pd.DataFrame(all_r, columns=RCOLS),
+        "failed": failed, "n": len(symbols), "years": years,
+        "time": pd.Timestamp.now().strftime("%d-%b-%Y %H:%M")}
+
+# =====================================================================
+# 9. RESULTS
+# =====================================================================
+if "hv" not in st.session_state:
+    st.info("Choose stocks in the sidebar and click **▶ Run horizon validation**.")
+    st.stop()
+
+H = st.session_state["hv"]
+T, R = H["T"], H["R"]
+st.caption(f"Last run: {H['time']} · {H['n']} stocks · {H['years']} years")
+
+st.subheader("📊 Summary by category")
+S = pd.DataFrame({cat: summarise(T[T["Category"] == cat], R[R["Category"] == cat])
+                  for cat in CATS}).T
+st.dataframe(S, use_container_width=True)
+st.caption("Total net % and Max DD add up individual trade returns (₹1 lakh each), "
+           "not a portfolio return. 'Random' = random entry days in the same stocks, "
+           "held for the same number of days.")
+
+tabs = st.tabs(CATS)
+for cat, tab in zip(CATS, tabs):
+    with tab:
+        t = T[T["Category"] == cat]
+        r = R[R["Category"] == cat]
+        v = S.loc[cat, "Verdict"]
+        if v.startswith("✅"):
+            st.success(f"**Verdict:** {v}")
+        elif v.startswith(("🟡", "⚠️")):
+            st.warning(f"**Verdict:** {v}")
+        else:
+            st.error(f"**Verdict:** {v}")
+        if t.empty:
+            st.info("No trades for this category.")
+            continue
+
+        st.markdown("**By market mood** (Nifty above / below its 200-day average)")
+        up_r, dn_r = r[r["Nifty up"]], r[~r["Nifty up"]]
+        mood = pd.DataFrame({
+            "Nifty uptrend": {**metrics(t[t["Nifty up"]]),
+                              "Random avg net %": round(up_r["Net %"].mean(), 2)
+                              if not up_r.empty else None},
+            "Nifty downtrend": {**metrics(t[~t["Nifty up"]]),
+                                "Random avg net %": round(dn_r["Net %"].mean(), 2)
+                                if not dn_r.empty else None},
+        }).T
+        st.dataframe(mood, use_container_width=True)
+
+        c1, c2 = st.columns([3, 2])
+        with c1:
+            st.markdown("**Year by year**")
+            yr = pd.DataFrame({y: metrics(g) for y, g in t.groupby("Year")}).T
+            st.dataframe(yr, use_container_width=True)
+        with c2:
+            st.markdown("**How trades ended**")
+            ex = (t["Exit reason"].value_counts(normalize=True) * 100).round(1)
+            st.dataframe(ex.rename("% of trades").to_frame(), use_container_width=True)
+
+        ts = t.sort_values("Exit date")
+        fig = go.Figure(go.Scatter(x=pd.to_datetime(ts["Exit date"]), y=ts["Net %"].cumsum(),
+                                   mode="lines", name=cat))
+        fig.update_layout(title="Cumulative net % (sum of trade returns)", height=380)
+        st.plotly_chart(fig, use_container_width=True)
+
+        with st.expander(f"All trades ({len(t)})"):
+            st.dataframe(t, hide_index=True, use_container_width=True)
+
+st.download_button("⬇ Download all trades (CSV)", T.to_csv(index=False).encode("utf-8"),
+                   "horizon_validation_trades.csv", "text/csv")
+if H["failed"]:
+    st.caption(f"{H['failed']} symbols skipped (no data or under ~1.5 years of history).")
+st.info("Uses today's index members, so companies that were delisted or collapsed are missing "
+        "(survivorship bias) – real results are likely somewhat worse. Educational tool only.")
