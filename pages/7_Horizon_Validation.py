@@ -3,13 +3,13 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 import yfinance as yf
-from indices import INDEX_FILES, get_index
+from universe import universe_picker, save_validation, load_validation, short
 from watchlist_store import load_lists, save_lists
 
 st.set_page_config(page_title="Horizon Validation", layout="wide")
-st.title("🧪 Horizon Validation – Swing · Short-term · Positional")
-st.caption("Replays the Opportunities page rules on every past trading day, with the same "
-           "entries, stops, T1/T2, exits and charges – then shows which stocks they work on.")
+st.markdown("## 🧪 Horizon Validation")
+st.caption("Tests the Opportunities page rules on each stock's own history – same entries, "
+           "stops, T1/T2, exits and charges – so you know which stocks each rule works on.")
 
 CATS = ["⚡ Swing", "📅 Short-term", "📆 Positional"]
 MAX_HOLD = {"⚡ Swing": 10, "📅 Short-term": 20, "📆 Positional": 63}
@@ -18,32 +18,12 @@ WARMUP = 260
 TCOLS = ["Category", "Symbol", "Signal date", "Entry date", "Exit date", "Entry ₹",
          "Avg exit ₹", "Days", "Exit reason", "Net %", "Year", "Nifty up"]
 RCOLS = ["Category", "Symbol", "Net %", "Nifty up"]
+VERDICTS = {"✅": "✅ Proven", "🟡": "🟡 Promising", "🟠": "🟠 Marginal", "❌": "❌ Avoid"}
 
 # =====================================================================
-# 1. SETTINGS
+# 1. SETTINGS (universe shared with Opportunities)
 # =====================================================================
-st.sidebar.header("Stocks to test")
-mode = st.sidebar.radio("Test on", ["Nifty 500", "Selected indices", "My watchlists"])
-base = []
-if mode == "Nifty 500":
-    d0 = get_index("Nifty 500")
-    base = list(d0["Symbol"].astype(str).str.strip()) if not d0.empty else []
-elif mode == "Selected indices":
-    picks = st.sidebar.multiselect("Indices", list(INDEX_FILES), default=["Nifty 100"])
-    for p in picks:
-        d0 = get_index(p)
-        if not d0.empty:
-            base += list(d0["Symbol"].astype(str).str.strip())
-else:
-    wl = load_lists()
-    wl.update(st.session_state.get("watchlists", {}))
-    picks = st.sidebar.multiselect("Watchlists", list(wl), default=list(wl)[:1])
-    for p in picks:
-        base += wl[p]
-
-symbols = tuple(dict.fromkeys(
-    str(s).strip().upper() + ("" if str(s).strip().upper().endswith((".NS", ".BO")) else ".NS")
-    for s in base if str(s).strip()))
+mode, label, symbols = universe_picker()
 
 st.sidebar.header("Test settings")
 years = st.sidebar.slider("Years to test", 3, 5, 5)
@@ -51,13 +31,8 @@ min_price = st.sidebar.number_input("Min price (₹)", 0, 5000, 50, 10)
 min_value = st.sidebar.number_input("Min avg daily traded value (₹ Cr)", 0.0, 500.0, 5.0, 1.0)
 
 st.sidebar.header("Per-stock verdict")
-min_trades = st.sidebar.slider("Min trades per stock to be 'Proven'", 3, 20, 8)
-min_pf = st.sidebar.slider("Min profit factor per stock", 1.0, 3.0, 1.5, 0.1)
-
-st.caption(f"{len(symbols)} stocks selected · last {years} years · ₹1,00,000 per trade · "
-           "delivery charges included")
-if len(symbols) > 200:
-    st.info("Large test: first run takes roughly 5–15 minutes. Results are cached for 12 hours.")
+min_trades = st.sidebar.slider("Min trades to be 'Proven'", 3, 20, 8)
+min_pf = st.sidebar.slider("Min profit factor", 1.0, 3.0, 1.5, 0.1)
 
 
 # =====================================================================
@@ -256,7 +231,7 @@ def simulate(cat, A, start, sym):
 
 
 # =====================================================================
-# 5. RANDOM BENCHMARK – same stock, same number of trades, same holding days
+# 5. RANDOM BENCHMARK – same stock, same holding days
 # =====================================================================
 def random_entries(cat, A, start, trades, rng, sym):
     if not trades:
@@ -306,7 +281,7 @@ def run_chunk(chunk, start_str, years, min_price, min_value):
             A = prepare(d, nifty, min_price, min_value)
             cutoff = A["dates"][-1] - pd.DateOffset(years=years)
             start = max(WARMUP, int(A["dates"].searchsorted(cutoff)))
-            sym = t.replace(".NS", "").replace(".BO", "")
+            sym = short(t)
             for cat in CATS:
                 tr = simulate(cat, A, start, sym)
                 trades.extend(tr)
@@ -317,7 +292,7 @@ def run_chunk(chunk, start_str, years, min_price, min_value):
 
 
 # =====================================================================
-# 7. METRICS
+# 7. METRICS & PER-STOCK VERDICT
 # =====================================================================
 def metrics(df):
     if df.empty:
@@ -334,52 +309,75 @@ def metrics(df):
             "Avg days": round(df["Days"].mean(), 1)}
 
 
-def per_stock(t, r):
-    """One row per stock in a category, each with its own verdict."""
+def per_stock(t, r, cat):
     rows = []
     for sym, g in t.groupby("Symbol"):
         m = metrics(g)
         rr = r[r["Symbol"] == sym]["Net %"]
         rand_avg = float(rr.mean()) if len(rr) else np.nan
-        pf = m["Profit factor"]
-        beats = (not np.isnan(rand_avg)) and m["Avg net %"] > rand_avg
-        if m["Trades"] >= min_trades and pf >= min_pf and beats and m["Avg net %"] > 0:
+        pf, avg = m["Profit factor"], m["Avg net %"]
+        beats = (not np.isnan(rand_avg)) and avg > rand_avg
+        if m["Trades"] >= min_trades and pf >= min_pf and beats and avg > 0:
             v = "✅ Proven"
-        elif pf >= min_pf and m["Avg net %"] > 0:
-            v = ("🟡 Promising (few trades)" if m["Trades"] < min_trades
-                 else "🟡 Profitable, not above random")
+        elif pf >= min_pf and avg > 0:
+            v = "🟡 Promising"
         elif pf >= 1.0:
             v = "🟠 Marginal"
         else:
             v = "❌ Avoid"
-        rows.append({"Symbol": sym, "Stock verdict": v, "Trades": m["Trades"],
-                     "Win rate %": m["Win rate %"], "Avg net %": m["Avg net %"],
-                     "Profit factor": pf,
-                     "Random avg net %": None if np.isnan(rand_avg) else round(rand_avg, 2),
-                     "Beats random": "Yes" if beats else "No",
-                     "Total net %": m["Total net %"], "Max DD (% pts)": m["Max DD (% pts)"],
-                     "Avg days": m["Avg days"],
-                     "Last trade": g["Exit date"].max()})
-    if not rows:
-        return pd.DataFrame()
-    order = {"✅": 0, "🟡": 1, "🟠": 2, "❌": 3}
-    df = pd.DataFrame(rows)
-    df["_o"] = df["Stock verdict"].str[0].map(order)
-    df = df.sort_values(["_o", "Profit factor"], ascending=[True, False]).drop(columns="_o")
-    return df.reset_index(drop=True)
+        if v == "🟡 Promising":
+            note = "few trades" if m["Trades"] < min_trades else "not above random"
+        elif v == "✅ Proven":
+            note = f"beats random by {avg - rand_avg:+.2f}%"
+        else:
+            note = ""
+        rows.append({"Category": cat, "Symbol": sym, "Stock verdict": v, "Note": note,
+                     "Trades": m["Trades"], "Win rate %": m["Win rate %"],
+                     "Avg net %": avg, "Random avg %": None if np.isnan(rand_avg)
+                     else round(rand_avg, 2),
+                     "Profit factor": min(pf, 99.0), "Total net %": m["Total net %"],
+                     "Max DD (% pts)": m["Max DD (% pts)"], "Avg days": m["Avg days"],
+                     "Last trade": str(g["Exit date"].max())})
+    return pd.DataFrame(rows)
 
+
+TABLE_CFG = {
+    "Stock verdict": st.column_config.TextColumn("Verdict"),
+    "Win rate %": st.column_config.ProgressColumn("Win rate", min_value=0, max_value=100,
+                                                  format="%.0f%%"),
+    "Avg net %": st.column_config.NumberColumn("Avg / trade", format="%+.2f%%"),
+    "Random avg %": st.column_config.NumberColumn("Random avg", format="%+.2f%%"),
+    "Profit factor": st.column_config.NumberColumn("Profit factor", format="%.2f"),
+    "Total net %": st.column_config.NumberColumn("Total", format="%+.1f%%"),
+    "Max DD (% pts)": st.column_config.NumberColumn("Max DD", format="%.1f"),
+    "Avg days": st.column_config.NumberColumn("Avg days", format="%.1f"),
+}
+SHOW = ["Symbol", "Stock verdict", "Note", "Trades", "Win rate %", "Avg net %",
+        "Random avg %", "Profit factor", "Total net %", "Max DD (% pts)", "Avg days",
+        "Last trade"]
 
 # =====================================================================
 # 8. RUN
 # =====================================================================
-if st.button("▶ Run horizon validation", type="primary", disabled=not symbols):
+with st.container(border=True):
+    a, b = st.columns([3, 1])
+    a.markdown(f"**Universe:** {label} · **{len(symbols)}** stocks · last {years} years · "
+               "₹1 lakh per trade · charges included")
+    if len(symbols) > 600:
+        a.caption("⏱️ Entire market: about 20–40 minutes the first time (cached 12 hours). "
+                  "Best run on your laptop.")
+    elif len(symbols) > 200:
+        a.caption("⏱️ About 5–15 minutes the first time (cached 12 hours).")
+    run = b.button("▶ Run validation", type="primary", disabled=not symbols,
+                   use_container_width=True)
+
+if run:
     start_str = (pd.Timestamp.today() - pd.DateOffset(years=years + 1)).strftime("%Y-%m-%d")
     chunks = [symbols[i:i + 100] for i in range(0, len(symbols), 100)]
     all_t, all_r, failed = [], [], 0
     bar = st.progress(0.0)
     for k, ch in enumerate(chunks, 1):
-        bar.progress((k - 1) / len(chunks), text=f"Testing batch {k}/{len(chunks)} "
-                                                 f"({len(symbols)} stocks)")
+        bar.progress((k - 1) / len(chunks), text=f"Testing batch {k}/{len(chunks)}")
         try:
             t_, r_, f_ = run_chunk(ch, start_str, years, float(min_price), float(min_value))
         except Exception:
@@ -391,126 +389,142 @@ if st.button("▶ Run horizon validation", type="primary", disabled=not symbols)
     bar.empty()
     st.session_state["hv"] = {
         "T": pd.DataFrame(all_t, columns=TCOLS), "R": pd.DataFrame(all_r, columns=RCOLS),
-        "failed": failed, "n": len(symbols), "years": years,
+        "failed": failed, "n": len(symbols), "label": label, "years": years,
         "time": pd.Timestamp.now().strftime("%d-%b-%Y %H:%M")}
+
+if "hv" not in st.session_state:
+    _, meta = load_validation()
+    if meta:
+        st.info(f"Last saved validation: {meta.get('time')} on {meta.get('universe')}. "
+                "It is already linked to the Opportunities page. Click **▶ Run validation** "
+                "to refresh or see the details here.")
+    else:
+        st.info("Choose a universe in the sidebar and click **▶ Run validation**.")
+    st.stop()
 
 # =====================================================================
 # 9. RESULTS
 # =====================================================================
-if "hv" not in st.session_state:
-    st.info("Choose stocks in the sidebar and click **▶ Run horizon validation**.")
-    st.stop()
-
 H = st.session_state["hv"]
 T, R = H["T"], H["R"]
-st.caption(f"Last run: {H['time']} · {H['n']} stocks · {H['years']} years")
+PS = {cat: per_stock(T[T["Category"] == cat], R[R["Category"] == cat], cat) for cat in CATS}
+ALL = pd.concat([p for p in PS.values() if not p.empty], ignore_index=True) \
+    if any(not p.empty for p in PS.values()) else pd.DataFrame(columns=["Category", "Symbol",
+                                                                       "Stock verdict"])
+save_validation(ALL[["Category", "Symbol", "Stock verdict", "Trades", "Profit factor",
+                     "Avg net %"]] if not ALL.empty else ALL,
+                {"time": H["time"], "universe": H["label"]})
 
-# ---------- Overview: proven stocks in each category ----------
-PS = {cat: per_stock(T[T["Category"] == cat], R[R["Category"] == cat]) for cat in CATS}
+proven = ALL[ALL["Stock verdict"] == "✅ Proven"]
+multi = proven.groupby("Symbol")["Category"].apply(list)
+multi = multi[multi.apply(len) >= 2]
 
-st.subheader("🏆 Proven stocks by category")
-ov = st.columns(3)
-for col, cat in zip(ov, CATS):
-    ps = PS[cat]
-    proven = [] if ps.empty else ps[ps["Stock verdict"] == "✅ Proven"]["Symbol"].tolist()
-    with col:
-        st.markdown(f"**{cat}** – {len(proven)} proven")
-        st.write(", ".join(proven) if proven else "None yet")
+with st.container(border=True):
+    st.markdown(f"**📊 Results** · {H['label']} · {H['n']} stocks · {H['years']} years · "
+                f"run {H['time']} · 🔗 linked to Opportunities")
+    k = st.columns(5)
+    k[0].metric("Stocks with trades", int(T["Symbol"].nunique()) if not T.empty else 0)
+    for col, cat in zip(k[1:4], CATS):
+        n_p = int((PS[cat]["Stock verdict"] == "✅ Proven").sum()) if not PS[cat].empty else 0
+        col.metric(f"{cat} proven", n_p)
+    k[4].metric("⭐ Proven in 2+ horizons", len(multi))
 
-all_proven = sorted({s for ps in PS.values() if not ps.empty
-                     for s in ps[ps["Stock verdict"] == "✅ Proven"]["Symbol"]})
-if all_proven:
-    by_cat = {}
-    for cat in CATS:
-        ps = PS[cat]
-        if not ps.empty:
-            for s in ps[ps["Stock verdict"] == "✅ Proven"]["Symbol"]:
-                by_cat.setdefault(s, []).append(cat)
-    st.dataframe(pd.DataFrame({"Symbol": list(by_cat),
-                               "Proven in": [" · ".join(v) for v in by_cat.values()],
-                               "No. of categories": [len(v) for v in by_cat.values()]})
-                 .sort_values("No. of categories", ascending=False),
-                 hide_index=True, use_container_width=True)
-    st.caption("Stocks proven in more than one category are the most reliable candidates.")
+tabs = st.tabs([f"{c} ({int((PS[c]['Stock verdict'] == '✅ Proven').sum()) if not PS[c].empty else 0})"
+                for c in CATS] + [f"⭐ Multi-horizon leaders ({len(multi)})"])
 
-tabs = st.tabs(CATS)
-for cat, tab in zip(CATS, tabs):
+for cat, tab in zip(CATS, tabs[:3]):
     with tab:
-        t = T[T["Category"] == cat]
-        r = R[R["Category"] == cat]
-        ps = PS[cat]
-        if t.empty or ps.empty:
+        t, ps = T[T["Category"] == cat], PS[cat]
+        if ps.empty:
             st.info("No trades for this category.")
             continue
 
-        # ---------- Per-stock results (main table for choosing stocks) ----------
-        st.markdown("### 🏷️ Per-stock results – choose stocks here")
         cnt = ps["Stock verdict"].str[0].value_counts()
-        k1, k2, k3, k4 = st.columns(4)
-        k1.metric("✅ Proven", int(cnt.get("✅", 0)))
-        k2.metric("🟡 Promising", int(cnt.get("🟡", 0)))
-        k3.metric("🟠 Marginal", int(cnt.get("🟠", 0)))
-        k4.metric("❌ Avoid", int(cnt.get("❌", 0)))
+        f1, f2 = st.columns([3, 2])
+        choice = f1.radio("Show", list(VERDICTS.values()) + ["All"], horizontal=True,
+                          key=f"f_{cat}",
+                          format_func=lambda x: x if x == "All"
+                          else f"{x} ({int(cnt.get(x[0], 0))})")
+        search = f2.text_input("Search symbol", key=f"s_{cat}", placeholder="e.g. HAL",
+                               label_visibility="collapsed")
+        view = ps if choice == "All" else ps[ps["Stock verdict"] == choice]
+        if search:
+            view = view[view["Symbol"].str.contains(search.strip().upper(), regex=False)]
+        view = view.sort_values(["Profit factor", "Trades"], ascending=False)
 
-        show = st.multiselect("Show", ["✅", "🟡", "🟠", "❌"], default=["✅", "🟡"],
-                              format_func=lambda x: {"✅": "✅ Proven", "🟡": "🟡 Promising",
-                                                     "🟠": "🟠 Marginal", "❌": "❌ Avoid"}[x],
-                              key=f"show_{cat}")
-        view = ps[ps["Stock verdict"].str[0].isin(show)]
         if view.empty:
-            st.info("No stocks in the selected groups.")
+            st.info("No stocks match.")
         else:
-            st.dataframe(view, hide_index=True, use_container_width=True)
-        st.caption(f"✅ Proven = at least {min_trades} trades, profit factor ≥ {min_pf}, "
-                   "positive average after charges, and better than random entries in the "
-                   "same stock. Per-stock samples are small, so treat Proven as 'worth "
-                   "trading with a stop-loss', not certain.")
+            st.dataframe(view[SHOW], hide_index=True, use_container_width=True,
+                         column_config=TABLE_CFG, height=min(38 + 35 * len(view), 560))
 
-        proven = ps[ps["Stock verdict"] == "✅ Proven"]["Symbol"].tolist()
-        if proven:
-            wl_name = "Proven – " + cat.split(" ", 1)[1]
-            if st.button(f"⭐ Save {len(proven)} proven stocks to watchlist '{wl_name}'",
-                         key=f"save_{cat}"):
-                lists = load_lists()
-                lists[wl_name] = [s + ".NS" for s in proven]
-                save_lists(lists)
-                st.session_state["watchlists"] = lists
-                st.success(f"Saved to watchlist '{wl_name}'.")
+        b1, b2, _ = st.columns([2, 2, 3])
+        prov = ps[ps["Stock verdict"] == "✅ Proven"]["Symbol"].tolist()
+        wl_name = "Proven – " + cat.split(" ", 1)[1]
+        if b1.button(f"⭐ Save {len(prov)} proven to '{wl_name}'", key=f"save_{cat}",
+                     disabled=not prov, use_container_width=True):
+            lists = load_lists()
+            lists[wl_name] = [s + ".NS" for s in prov]
+            save_lists(lists)
+            st.session_state["watchlists"] = lists
+            st.toast(f"Saved {len(prov)} stocks to '{wl_name}'")
+        if b2.button("🎯 Open Opportunities", key=f"opp_{cat}", use_container_width=True):
+            st.switch_page("pages/6_Opportunities.py")
 
-        with st.expander("🔎 Trades for one stock"):
-            one = st.selectbox("Stock", ps["Symbol"].tolist(), key=f"one_{cat}")
-            st.dataframe(t[t["Symbol"] == one].sort_values("Entry date"),
-                         hide_index=True, use_container_width=True)
+        st.caption(f"✅ Proven = ≥ {min_trades} trades, profit factor ≥ {min_pf}, positive after "
+                   "charges, and better than random entries in the same stock. Samples per "
+                   "stock are small – use a stop-loss on every trade.")
 
-        # ---------- Category overview (secondary) ----------
-        st.divider()
-        m = metrics(t)
-        st.markdown(f"#### Category overview – all stocks together: {m['Trades']} trades, "
-                    f"profit factor {m['Profit factor']}, avg {m['Avg net %']}% per trade")
-        st.caption("This shows how the rule does if you took every signal on every stock. "
-                   "Use the per-stock table above to choose where to apply it.")
+        with st.expander("🔎 Trade history for one stock"):
+            one = st.selectbox("Stock", sorted(ps["Symbol"].tolist()), key=f"one_{cat}")
+            st.dataframe(t[t["Symbol"] == one].sort_values("Entry date").drop(
+                columns=["Category"]), hide_index=True, use_container_width=True)
 
-        c1, c2 = st.columns([3, 2])
-        with c1:
-            st.markdown("**By market mood** (Nifty above / below its 200-day average)")
-            mood = pd.DataFrame({"Nifty uptrend": metrics(t[t["Nifty up"]]),
-                                 "Nifty downtrend": metrics(t[~t["Nifty up"]])}).T
-            st.dataframe(mood, use_container_width=True)
-        with c2:
-            st.markdown("**How trades ended**")
-            ex = (t["Exit reason"].value_counts(normalize=True) * 100).round(1)
-            st.dataframe(ex.rename("% of trades").to_frame(), use_container_width=True)
+        with st.expander("📈 Category overview – all stocks combined"):
+            m = metrics(t)
+            o1, o2, o3, o4 = st.columns(4)
+            o1.metric("Trades", m["Trades"])
+            o2.metric("Profit factor", m["Profit factor"])
+            o3.metric("Avg / trade", f"{m['Avg net %']:+.2f}%")
+            o4.metric("Win rate", f"{m['Win rate %']:.0f}%")
+            c1, c2 = st.columns([3, 2])
+            with c1:
+                st.markdown("**By market mood**")
+                st.dataframe(pd.DataFrame({"Nifty uptrend": metrics(t[t["Nifty up"]]),
+                                           "Nifty downtrend": metrics(t[~t["Nifty up"]])}).T,
+                             use_container_width=True)
+            with c2:
+                st.markdown("**How trades ended**")
+                ex = (t["Exit reason"].value_counts(normalize=True) * 100).round(1)
+                st.dataframe(ex.rename("% of trades").to_frame(), use_container_width=True)
+            ts = t.sort_values("Exit date")
+            fig = go.Figure(go.Scatter(x=pd.to_datetime(ts["Exit date"]),
+                                       y=ts["Net %"].cumsum(), mode="lines"))
+            fig.update_layout(height=300, margin=dict(t=20, b=20),
+                              yaxis_title="Cumulative net %")
+            st.plotly_chart(fig, use_container_width=True)
 
-        ts = t.sort_values("Exit date")
-        fig = go.Figure(go.Scatter(x=pd.to_datetime(ts["Exit date"]), y=ts["Net %"].cumsum(),
-                                   mode="lines", name=cat))
-        fig.update_layout(title="Cumulative net % – all stocks (sum of trade returns)",
-                          height=350)
-        st.plotly_chart(fig, use_container_width=True)
+with tabs[3]:
+    if multi.empty:
+        st.info("No stock is proven in more than one horizon yet. Try a larger universe.")
+    else:
+        rows = []
+        for sym, cats in multi.items():
+            r = {"Symbol": sym, "Proven in": " · ".join(cats), "Horizons": len(cats)}
+            for cat in CATS:
+                hit = PS[cat][PS[cat]["Symbol"] == sym] if not PS[cat].empty else PS[cat]
+                r[f"{cat} PF"] = float(hit["Profit factor"].iloc[0]) if len(hit) else None
+            rows.append(r)
+        lead = pd.DataFrame(rows).sort_values("Horizons", ascending=False)
+        st.dataframe(lead, hide_index=True, use_container_width=True,
+                     column_config={f"{c} PF": st.column_config.NumberColumn(format="%.2f")
+                                    for c in CATS})
+        st.caption("These stocks responded well to more than one rule – the most reliable "
+                   "candidates when they appear on the Opportunities page.")
 
-st.download_button("⬇ Download all trades (CSV)", T.to_csv(index=False).encode("utf-8"),
-                   "horizon_validation_trades.csv", "text/csv")
+st.download_button("⬇ Download per-stock results (CSV)", ALL.to_csv(index=False).encode("utf-8"),
+                   "horizon_per_stock.csv", "text/csv")
 if H["failed"]:
-    st.caption(f"{H['failed']} symbols skipped (no data or under ~1.5 years of history).")
-st.info("Uses today's index members, so delisted companies are missing (survivorship bias). "
-        "Past results do not guarantee future results. Educational tool only.")
+    st.caption(f"{H['failed']} symbols skipped (no Yahoo data or under ~1.5 years of history).")
+st.caption("Uses today's stock list, so delisted companies are missing (survivorship bias). "
+           "Past results do not guarantee future results. Educational tool only.")

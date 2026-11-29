@@ -1,63 +1,18 @@
-import io
 import numpy as np
 import pandas as pd
-import requests
 import streamlit as st
 import yfinance as yf
-from indices import INDEX_FILES, get_index
-from watchlist_store import load_lists
+from universe import universe_picker, load_validation, short
 
 st.set_page_config(page_title="Opportunities", layout="wide")
-st.title("🎯 Market Opportunities")
+st.markdown("## 🎯 Market Opportunities")
 st.caption("⚡ Swing momentum (2–10 days) · 📅 Short-term pullback (1–4 weeks) · "
            "📆 Positional trend (1–3 months)")
 
-HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "*/*"}
-
-
 # =====================================================================
-# 1. UNIVERSE – entire NSE market by default
+# 1. SETTINGS (universe shared with Horizon Validation)
 # =====================================================================
-@st.cache_data(ttl=86400, show_spinner="Loading NSE stock list...")
-def all_nse_symbols():
-    try:
-        r = requests.get("https://archives.nseindia.com/content/equities/EQUITY_L.csv",
-                         headers=HEADERS, timeout=20)
-        r.raise_for_status()
-        df = pd.read_csv(io.StringIO(r.text))
-        df.columns = df.columns.str.strip()
-        df = df[df["SERIES"].astype(str).str.strip() == "EQ"]
-        return sorted(df["SYMBOL"].astype(str).str.strip().unique())
-    except Exception:
-        n500 = get_index("Nifty 500")           # fallback if NSE blocks the download
-        return sorted(n500["Symbol"].astype(str).str.strip().unique()) if not n500.empty else []
-
-
-st.sidebar.header("Universe")
-mode = st.sidebar.radio("Scan", ["Entire NSE market", "Nifty 500",
-                                 "Selected indices", "My watchlists"])
-base = []
-if mode == "Entire NSE market":
-    base = all_nse_symbols()
-elif mode == "Nifty 500":
-    d0 = get_index("Nifty 500")
-    base = list(d0["Symbol"].astype(str).str.strip()) if not d0.empty else []
-elif mode == "Selected indices":
-    picks = st.sidebar.multiselect("Indices", list(INDEX_FILES), default=["Nifty Midcap 150"])
-    for p in picks:
-        d0 = get_index(p)
-        if not d0.empty:
-            base += list(d0["Symbol"].astype(str).str.strip())
-else:
-    wl = load_lists()
-    wl.update(st.session_state.get("watchlists", {}))
-    picks = st.sidebar.multiselect("Watchlists", list(wl), default=list(wl)[:1])
-    for p in picks:
-        base += wl[p]
-
-symbols = tuple(dict.fromkeys(
-    s.strip().upper() + ("" if s.strip().upper().endswith((".NS", ".BO")) else ".NS")
-    for s in base if str(s).strip()))
+mode, label, symbols = universe_picker()
 
 st.sidebar.header("Liquidity filter")
 min_price = st.sidebar.number_input("Min price (₹)", 0, 5000, 50, 10)
@@ -67,6 +22,14 @@ st.sidebar.header("Position sizing")
 capital = st.sidebar.number_input("Capital (₹)", 10000, 100000000, 100000, 10000)
 risk_pct = st.sidebar.slider("Risk per trade (%)", 0.25, 3.0, 1.0, 0.25)
 top_n = st.sidebar.slider("Show top N per category", 10, 100, 25, 5)
+
+st.sidebar.header("Validation link")
+only_proven = st.sidebar.checkbox("Show only stocks ✅ Proven for that horizon", False)
+
+vdf, vmeta = load_validation()
+vmap = {}
+if vdf is not None and not vdf.empty:
+    vmap = {(str(s), c): v for s, c, v in zip(vdf["Symbol"], vdf["Category"], vdf["Stock verdict"])}
 
 
 # =====================================================================
@@ -93,21 +56,19 @@ def nifty_stats():
                         multi_level_index=False)
         c = n["Close"].dropna()
         return {"r63": float(c.iloc[-1] / c.iloc[-64] - 1),
-                "r126": float(c.iloc[-1] / c.iloc[-127] - 1),
-                "close": float(c.iloc[-1]),
                 "above50": bool(c.iloc[-1] > c.ewm(span=50, adjust=False).mean().iloc[-1]),
                 "above200": bool(c.iloc[-1] > c.rolling(200).mean().iloc[-1])}
     except Exception:
-        return {"r63": 0.0, "r126": 0.0, "close": None, "above50": True, "above200": True}
+        return {"r63": 0.0, "above50": True, "above200": True}
 
 
 # =====================================================================
-# 3. ANALYSIS
+# 3. ANALYSIS (rules unchanged – Horizon Validation tests these same rules)
 # =====================================================================
 def rsi14(c):
     delta = c.diff()
-    ag = delta.clip(lower=0).ewm(alpha=1/14, adjust=False).mean()
-    al = (-delta.clip(upper=0)).ewm(alpha=1/14, adjust=False).mean()
+    ag = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    al = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     return 100 - 100 / (1 + ag / al)
 
 
@@ -142,7 +103,7 @@ def analyze(sym, d, n63):
     macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
     hist = macd - macd.ewm(span=9, adjust=False).mean()
     tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
-    atr = float(tr.ewm(alpha=1/14, adjust=False).mean().iloc[-1])
+    atr = float(tr.ewm(alpha=1 / 14, adjust=False).mean().iloc[-1])
 
     e20, e50 = float(ema20.iloc[-1]), float(ema50.iloc[-1])
     s50, s200 = float(sma50.iloc[-1]), float(sma200.iloc[-1])
@@ -157,20 +118,18 @@ def analyze(sym, d, n63):
     r126 = close / float(c.iloc[-127]) - 1
     rs63 = (r63 - n63) * 100
 
-    base_row = {"Symbol": sym.replace(".NS", "").replace(".BO", ""),
-                "Code": sym,
+    base_row = {"Symbol": short(sym), "Code": sym,
                 "Close ₹": round(close, 2), "Chg %": round(chg1 * 100, 2),
                 "Vol × avg": round(vol_ratio, 2), "Value ₹Cr": round(value_cr, 1),
                 "RSI": round(rsi, 1), "RS vs Nifty 3M %": round(rs63, 1),
                 "From 52w high %": round((close / hi52 - 1) * 100, 1)}
     rows = []
 
-    # ---- ⚡ Swing momentum (2–10 days): stock moving today ----
     breakout = close >= hi20
     if (chg1 >= 0.02 and vol_ratio >= 1.5 and close > e20 and 55 <= rsi <= 78
             and (breakout or close_pos >= 0.75)):
         stop = max(low_today - 0.1 * atr, close - 1.5 * atr)
-        stop = min(stop, close - 0.75 * atr)                 # avoid a too-tight stop
+        stop = min(stop, close - 0.75 * atr)
         p = plan(close, stop, 1.5, 2.5)
         if p:
             strength = (min(vol_ratio, 4) / 4 * 30 + min(chg1 / 0.06, 1) * 30
@@ -181,7 +140,6 @@ def analyze(sym, d, n63):
                          "Entry range ₹": f"{close - 0.25 * atr:,.1f} – {close + 0.5 * atr:,.1f}",
                          **p, "Hold": "2–10 days", "Why": why})
 
-    # ---- 📅 Short-term pullback (1–4 weeks): dip to EMA20 in an uptrend ----
     dist20 = close / e20 - 1
     if (close > s50 and e20 > e50 and s50 > s200 and abs(dist20) <= 0.03
             and 40 <= rsi <= 62 and hist.iloc[-1] > hist.iloc[-2] and chg1 > 0):
@@ -196,7 +154,6 @@ def analyze(sym, d, n63):
                          "Entry range ₹": f"{max(close - 0.5 * atr, low10):,.1f} – {close + 0.25 * atr:,.1f}",
                          **p, "Hold": "1–4 weeks", "Why": why})
 
-    # ---- 📆 Positional trend (1–3 months): market leaders ----
     if (close > s50 > s200 and s200 > float(sma200.iloc[-21]) and rs63 > 0 and r126 > 0
             and close >= 0.85 * hi52 and 50 <= rsi <= 72):
         stop = min(close - 2 * atr, max(close - 3.5 * atr, s50 * 0.97))
@@ -216,18 +173,27 @@ def analyze(sym, d, n63):
 # =====================================================================
 # 4. RUN
 # =====================================================================
-st.caption(f"{len(symbols)} stocks in universe")
+with st.container(border=True):
+    a, b = st.columns([3, 1])
+    a.markdown(f"**Universe:** {label} · **{len(symbols)}** stocks")
+    if vmap:
+        a.caption(f"🔗 Validation linked – Horizon Validation run on {vmeta.get('time', '?')} "
+                  f"({vmeta.get('universe', '?')})")
+    else:
+        a.caption("🔗 No validation results yet – run Horizon Validation to add the "
+                  "'Validated' column.")
+    run = b.button("▶ Find opportunities", type="primary", disabled=not symbols,
+                   use_container_width=True)
 if len(symbols) > 600:
-    st.info("Large universe: first run takes about 5–10 minutes (results are cached for 6 hours).")
+    st.info("Large universe: first run takes about 5–10 minutes (cached for 6 hours).")
 
-if st.button("▶ Find opportunities", type="primary", disabled=not symbols):
+if run:
     ns = nifty_stats()
     rows, breadth, failed = [], [], 0
     chunks = [symbols[i:i + 100] for i in range(0, len(symbols), 100)]
     bar = st.progress(0.0)
     for k, ch in enumerate(chunks, 1):
-        bar.progress(k / len(chunks), text=f"Analysing batch {k}/{len(chunks)} "
-                                           f"({len(symbols)} stocks)")
+        bar.progress(k / len(chunks), text=f"Analysing batch {k}/{len(chunks)}")
         try:
             data = download_chunk(ch)
         except Exception:
@@ -251,7 +217,7 @@ if st.button("▶ Find opportunities", type="primary", disabled=not symbols):
     st.session_state["opp"] = {
         "rows": pd.DataFrame(rows), "nifty": ns, "liquid": len(breadth),
         "breadth": float(np.mean(breadth) * 100) if breadth else None,
-        "failed": failed, "universe": len(symbols),
+        "failed": failed, "universe": len(symbols), "label": label,
         "time": pd.Timestamp.now().strftime("%d-%b-%Y %H:%M")}
 
 # =====================================================================
@@ -262,65 +228,67 @@ if "opp" not in st.session_state:
     st.stop()
 
 R = st.session_state["opp"]
-res, ns = R["rows"], R["nifty"]
+res, ns = R["rows"].copy(), R["nifty"]
 
-st.subheader("🌡️ Market mood")
 if ns["above50"] and ns["above200"]:
     trend = "🟢 Uptrend"
 elif not ns["above50"] and not ns["above200"]:
     trend = "🔴 Downtrend"
 else:
     trend = "🟡 Mixed"
-m1, m2, m3, m4, m5 = st.columns(5)
-m1.metric("Universe", R["universe"])
-m2.metric("Liquid stocks analysed", R["liquid"])
-m3.metric("Breadth (% above 50-DMA)", "—" if R["breadth"] is None else f"{R['breadth']:.0f}%")
-m4.metric("Nifty trend", trend)
-m5.metric("Opportunities", len(res))
-st.caption(f"Last run: {R['time']}")
+
+with st.container(border=True):
+    st.markdown(f"**🌡️ Market mood** · {R['label']} · last run {R['time']}")
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Universe", R["universe"])
+    m2.metric("Liquid stocks", R["liquid"])
+    m3.metric("Above 50-DMA", "—" if R["breadth"] is None else f"{R['breadth']:.0f}%")
+    m4.metric("Nifty trend", trend)
+    m5.metric("Opportunities", len(res))
 
 if (R["breadth"] is not None and R["breadth"] < 40) or not ns["above50"]:
-    st.warning("⚠️ Weak market: fewer setups work. Reduce position size, prefer "
-               "Positional leaders, and be selective with Swing momentum trades.")
+    st.warning("⚠️ Weak market: fewer setups work. Reduce size, prefer Positional leaders.")
 
 if res.empty:
     st.info("No stocks matched today. This is normal on weak or quiet days.")
     st.stop()
 
-COLS = ["Symbol", "Strength", "Close ₹", "Chg %", "Entry range ₹", "Stop ₹", "T1 ₹", "T2 ₹",
-        "R:R T2", "Risk %", "Qty", "Hold", "Vol × avg", "Value ₹Cr", "RSI",
+res["Validated"] = [vmap.get((s, h), "— not tested") for s, h in zip(res["Symbol"], res["Horizon"])]
+if only_proven:
+    res = res[res["Validated"] == "✅ Proven"]
+
+COLS = ["Symbol", "Validated", "Strength", "Close ₹", "Chg %", "Entry range ₹", "Stop ₹",
+        "T1 ₹", "T2 ₹", "R:R T2", "Risk %", "Qty", "Vol × avg", "Value ₹Cr", "RSI",
         "RS vs Nifty 3M %", "From 52w high %", "Why"]
 CFG = {"Strength": st.column_config.ProgressColumn("Strength", min_value=0, max_value=100,
-                                                   format="%d")}
+                                                   format="%d"),
+       "Chg %": st.column_config.NumberColumn(format="%+.2f%%"),
+       "Close ₹": st.column_config.NumberColumn(format="₹%.2f")}
 GUIDE = {
-    "⚡ Swing": "Buy next morning inside the entry range. Skip if it opens above the range. "
-               "Book part at T1, trail the stop to entry, exit the rest at T2 or within 10 days.",
-    "📅 Short-term": "Buy inside the entry range over the next 1–3 days. Move the stop to entry "
-                    "once T1 is hit. Exit if the stock closes below EMA50.",
-    "📆 Positional": "Buy in the entry range or on a dip towards EMA20. Review weekly. "
-                    "Exit on a weekly close below the 50-day average or at T2.",
+    "⚡ Swing": "Buy next morning inside the entry range; skip if it opens above. Book half at "
+               "T1, move stop to entry, exit the rest at T2 or within 10 days.",
+    "📅 Short-term": "Buy inside the entry range over 1–3 days. Move stop to entry at T1. "
+                    "Exit on a close below EMA50.",
+    "📆 Positional": "Buy in the range or on a dip to EMA20. Review weekly. Exit on a weekly "
+                    "close below the 50-day average or at T2.",
 }
 
 labels = ["⚡ Swing", "📅 Short-term", "📆 Positional"]
 counts = [int((res["Horizon"] == h).sum()) for h in labels]
-tabs = st.tabs([f"⚡ Swing momentum ({counts[0]})", f"📅 Short-term pullback ({counts[1]})",
-                f"📆 Positional trend ({counts[2]})", "📋 All"])
+tabs = st.tabs([f"⚡ Swing ({counts[0]})", f"📅 Short-term ({counts[1]})",
+                f"📆 Positional ({counts[2]})"])
 
 for i, tab in enumerate(tabs):
     with tab:
-        if i < 3:
-            h = labels[i]
-            st.caption(GUIDE[h])
-            v = res[res["Horizon"] == h].sort_values("Strength", ascending=False).head(top_n)
-            cols = COLS
-        else:
-            v = res.sort_values(["Horizon", "Strength"], ascending=[True, False])
-            cols = ["Horizon"] + COLS
+        h = labels[i]
+        st.caption(GUIDE[h])
+        v = res[res["Horizon"] == h].copy()
         if v.empty:
             st.info("No stocks in this category today.")
             continue
-        v = v.reset_index(drop=True)
-        ev = st.dataframe(v[cols], hide_index=True, use_container_width=True,
+        v["_p"] = (v["Validated"] == "✅ Proven").astype(int)
+        v = v.sort_values(["_p", "Strength"], ascending=False).head(top_n).reset_index(drop=True)
+        ev = st.dataframe(v[COLS], hide_index=True, use_container_width=True,
                           column_config=CFG, on_select="rerun",
                           selection_mode="single-row", key=f"opp_tab_{i}")
         if ev.selection.rows:
@@ -329,10 +297,7 @@ for i, tab in enumerate(tabs):
                 st.session_state["selected_symbol"] = sel["Code"]
                 st.switch_page("app.py")
 
-st.download_button("⬇ Download all opportunities (CSV)",
+st.download_button("⬇ Download opportunities (CSV)",
                    res.drop(columns="Code").to_csv(index=False).encode("utf-8"),
                    "opportunities.csv", "text/csv")
-if R["failed"]:
-    st.caption(f"{R['failed']} symbols had no Yahoo data and were skipped.")
-st.info("A stock can appear in more than one category. Rules-based screening only – "
-        "check the Analyzer and Fundamentals before acting. Educational tool, not advice.")
+st.caption("✅ Proven stocks are listed first in each tab. Educational tool, not advice.")
