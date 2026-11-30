@@ -1,3 +1,6 @@
+import io
+import re
+
 import numpy as np
 import pandas as pd
 import streamlit as st
@@ -319,7 +322,54 @@ for i, tab in enumerate(tabs):
                 st.session_state["selected_symbol"] = sel["Code"]
                 st.switch_page("app.py")
 
-st.download_button("⬇ Download opportunities (CSV)",
-                   res.drop(columns="Code").to_csv(index=False).encode("utf-8"),
-                   "opportunities.csv", "text/csv")
+
+# =====================================================================
+# 6. CLEAN EXPORT (opens correctly in Excel)
+# =====================================================================
+def plain(x):
+    x = (str(x).replace("₹", "Rs").replace("–", "-").replace("—", "-")
+         .replace("×", "x").replace("✅", "Proven"))
+    x = re.sub(r"[^\x00-\x7F]+", "", x)                # drop emojis / special symbols
+    return re.sub(r"\s+", " ", x).strip()
+
+
+def clean_export(df):
+    out = df.drop(columns=[c for c in ["Code", "_p"] if c in df.columns]).copy()
+    out.columns = [plain(c) for c in out.columns]
+    for c in out.columns:
+        if out[c].dtype == object:
+            out[c] = out[c].map(plain)
+    if "R:R T2" in out.columns:                         # '1 : 2.5' -> 2.5 (Excel read it as time)
+        out = out.rename(columns={"R:R T2": "Reward to risk (T2)"})
+        out["Reward to risk (T2)"] = pd.to_numeric(
+            out["Reward to risk (T2)"].str.replace("1 :", "", regex=False).str.strip(),
+            errors="coerce")
+    if "Validated" in out.columns:
+        out["Validated"] = out["Validated"].replace({"Proven Proven": "Proven",
+                                                     "Proven": "Proven", "- not tested":
+                                                     "Not tested"})
+    return out
+
+
+export = clean_export(res)
+stamp = pd.Timestamp.now().strftime("%Y-%m-%d")
+d1, d2 = st.columns(2)
+try:
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
+        export.to_excel(xw, index=False, sheet_name="Opportunities")
+        ws = xw.sheets["Opportunities"]
+        for col in ws.columns:                          # auto column width
+            width = max(len(str(cell.value or "")) for cell in col)
+            ws.column_dimensions[col[0].column_letter].width = min(width + 2, 45)
+        ws.freeze_panes = "B2"
+    d1.download_button("⬇ Download opportunities (Excel)", buf.getvalue(),
+                       f"opportunities_{stamp}.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       use_container_width=True, type="primary")
+except Exception:
+    d1.caption("Excel export needs 'openpyxl' in requirements.txt.")
+d2.download_button("⬇ Download opportunities (CSV)",
+                   export.to_csv(index=False).encode("utf-8-sig"),
+                   f"opportunities_{stamp}.csv", "text/csv", use_container_width=True)
 st.caption("✅ Proven stocks are listed first in each tab. Educational tool, not advice.")
