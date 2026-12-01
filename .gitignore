@@ -17,3 +17,11 @@ __pycache__/
 # Windows system files 
 Thumbs.db 
 desktop.ini
+# Old copies of code 
+backup/ 
+
+# Local copies of app data (master copy is on the watchlists-data branch) 
+data/backups/ 
+data/horizon_results.csv 
+data/validation_history/ 
+data/picks/
