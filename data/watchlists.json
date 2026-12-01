@@ -30,6 +30,7 @@
     "INDUSINDBK.NS",
     "UGROCAP.NS",
     "PNB.NS",
+    "CANBK.NS",
     "SBIN.NS",
     "AXISBANK.NS",
     "SBICARD.NS",
@@ -44,7 +45,6 @@
     "INDOSTAR.NS",
     "BANKINDIA.NS",
     "INDIANB.NS",
-    "CANBK.NS",
     "CSBBANK.NS"
   ],
   "Metal Power Oil gas": [
