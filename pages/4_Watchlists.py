@@ -175,22 +175,24 @@ with g4.popover("🗑️ Delete"):
 codes = lists[cur]
 
 # =====================================================================
-# 6. SEARCH & ADD (new stock can be added at top or bottom)
+# 6. SEARCH & ADD
 # =====================================================================
 s1, s2, s3 = st.columns([5, 1.3, 1])
 pick = s1.selectbox("Search", master["Label"].tolist(), index=None,
                     placeholder="🔍 Search eg: infy, tata steel, hdfc bank, 500325",
                     label_visibility="collapsed")
-where = s2.selectbox("Add at", ["Bottom", "Top"], label_visibility="collapsed")
+where = s2.selectbox("Add at", ["Add at bottom", "Add at top"], label_visibility="collapsed")
 if s3.button("＋ Add", type="primary", disabled=pick is None, use_container_width=True):
     code = master.loc[master["Label"] == pick, "Code"].iloc[0]
     if code in codes:
         st.toast(f"{nm(code)} is already in {cur}")
     else:
-        codes.insert(0, code) if where == "Top" else codes.append(code)
+        if where == "Add at top":
+            codes.insert(0, code)
+        else:
+            codes.append(code)
         save_lists(lists)
-        st.session_state["wl_move_sym"] = code          # ready to reposition straight away
-        st.toast(f"Added {nm(code)} to {cur} ({where.lower()})")
+        st.toast(f"Added {nm(code)} to {cur}")
         st.rerun()
 
 last = st.session_state.get("selected_symbol")
@@ -200,36 +202,108 @@ if last and last not in codes:
         save_lists(lists)
         st.rerun()
 
-if master.empty:
-    st.caption("ℹ️ Stock list unavailable right now – use the Symbol Finder page to add stocks.")
-
-# =====================================================================
-# 7. WATCHLIST TABLE
-# =====================================================================
 if not codes:
     st.info(f"**{cur}** is empty – search above and click **＋ Add**.")
     st.stop()
 
+# =====================================================================
+# 7. VIEW SWITCH – normal table, or reorder mode
+# =====================================================================
+h1, h2, h3 = st.columns([3, 2, 2])
+h1.markdown(f"**{cur}** ({len(codes)})")
+reorder = h3.toggle("↕️ Reorder mode", key=f"reorder_{cur}",
+                    help="Turn on to change the order of stocks in this group")
+sort = "My order"
+if not reorder:
+    sort = h2.selectbox("Sort", ["My order", "% change ↓", "% change ↑", "Name A–Z"],
+                        label_visibility="collapsed")
+
+# ---------------------------------------------------------------------
+# 7a. REORDER MODE
+# ---------------------------------------------------------------------
+if reorder:
+    if HAS_DRAG:
+        st.info("🖱️ **Drag** a stock up or down to its new place. The order is saved as soon "
+                "as you drop it. Turn off **Reorder mode** when finished.")
+        labels = [f"{i}. {nm(c)}" for i, c in enumerate(codes, 1)]
+        back = dict(zip(labels, codes))
+        new_labels = sort_items(labels, direction="vertical",
+                                key=f"drag_{cur}_{'|'.join(codes)}")
+        if new_labels and new_labels != labels:
+            lists[cur] = [back[x] for x in new_labels]
+            save_lists(lists)
+            st.toast("✅ New order saved")
+            st.rerun()
+    else:
+        st.info("Pick a stock, then move it. It stays selected, so you can click "
+                "**⬆ Up / ⬇ Down** repeatedly. (Drag-and-drop needs `streamlit-sortables` "
+                "in requirements.txt.)")
+
+        # remembered choice (our own state, not tied to a widget key)
+        chosen = st.session_state.get("wl_mv")
+        if chosen not in codes:
+            chosen = codes[-1]                           # newest stock by default
+        pos = codes.index(chosen)
+
+        m1, m2 = st.columns([3, 2])
+        new_choice = m1.selectbox(
+            "Stock to move", codes, index=pos,
+            format_func=lambda c: f"{codes.index(c) + 1}. {nm(c)}",
+            key=f"mvsel_{cur}_{'|'.join(codes)}")
+        if new_choice != chosen:
+            st.session_state["wl_mv"] = new_choice
+            st.rerun()
+        m2.markdown(f"<div style='padding-top:30px'><b>{nm(chosen)}</b> is at position "
+                    f"<b>{pos + 1}</b> of {len(codes)}</div>", unsafe_allow_html=True)
+
+        def move_to(new_pos):
+            lst = lists[cur]
+            lst.remove(chosen)
+            lst.insert(max(0, min(new_pos, len(lst))), chosen)
+            save_lists(lists)
+            st.session_state["wl_mv"] = chosen           # keep it selected
+            st.rerun()
+
+        b = st.columns(6)
+        if b[0].button("⏫ Top", use_container_width=True, disabled=pos == 0):
+            move_to(0)
+        if b[1].button("⬆ Up", use_container_width=True, disabled=pos == 0):
+            move_to(pos - 1)
+        if b[2].button("⬇ Down", use_container_width=True, disabled=pos == len(codes) - 1):
+            move_to(pos + 1)
+        if b[3].button("⏬ Bottom", use_container_width=True, disabled=pos == len(codes) - 1):
+            move_to(len(codes))
+        target = b[4].number_input("Position", 1, len(codes), pos + 1,
+                                   label_visibility="collapsed",
+                                   key=f"pos_{cur}_{chosen}_{pos}")
+        if b[5].button("Move to #", use_container_width=True, disabled=target == pos + 1):
+            move_to(int(target) - 1)
+
+        # current order, with the chosen stock highlighted
+        order = pd.DataFrame({"#": range(1, len(codes) + 1),
+                              "Symbol": [("👉 " if c == chosen else "") + nm(c) for c in codes]})
+        st.dataframe(order, hide_index=True, use_container_width=True,
+                     height=min(38 + 35 * len(codes), 560))
+    st.stop()
+
+# ---------------------------------------------------------------------
+# 7b. NORMAL TABLE
+# ---------------------------------------------------------------------
 q = quotes(tuple(codes))
 rows = []
-for pos, c in enumerate(codes, 1):
+for p, c in enumerate(codes, 1):
     ltp, chg, pct, src = q.get(c, NA)
     exch = "BSE" if c.endswith(".BO") else ("INDEX" if c.startswith("^") else "NSE")
     if src and src != c:
         exch += " (via NSE)" if src.endswith(".NS") else " (via name)"
     rows.append({
-        "#": pos, "Code": c, "Symbol": nm(c), "Exch": exch,
+        "#": p, "Code": c, "Symbol": nm(c), "Exch": exch,
         "Chg": float("nan") if chg is None else chg,
         "Chg %": float("nan") if pct is None else pct,
         "": "" if chg is None else ("▲" if chg >= 0 else "▼"),
         "LTP": float("nan") if ltp is None else ltp,
     })
 view = pd.DataFrame(rows)
-
-h1, h2 = st.columns([4, 2])
-h1.markdown(f"**{cur}** ({len(codes)})")
-sort = h2.selectbox("Sort", ["My order", "% change ↓", "% change ↑", "Name A–Z"],
-                    label_visibility="collapsed")
 if sort == "% change ↓":
     view = view.sort_values("Chg %", ascending=False, na_position="last")
 elif sort == "% change ↑":
@@ -248,21 +322,18 @@ def color_row(r):
             else f"color:{GREY}" for k in r.index]
 
 
-shown = view.drop(columns="Code")
-styled = (shown.style.apply(color_row, axis=1)
+styled = (view.drop(columns="Code").style.apply(color_row, axis=1)
           .format({"Chg": "{:+,.2f}", "Chg %": "{:+.2f}%", "LTP": "{:,.2f}"}, na_rep="—"))
-
 event = st.dataframe(styled, hide_index=True, use_container_width=True,
                      height=min(38 + 35 * len(view), 700),
                      on_select="rerun", selection_mode="multi-row", key=f"tbl_{cur}")
-st.caption("Tick one or more rows to act on them. Prices refresh every 60 seconds "
-           "(Yahoo data may be delayed). '—' = no Yahoo data for this stock.")
-
-sel = [view.loc[i, "Code"] for i in event.selection.rows]
+st.caption("Tick rows to open, copy or remove them. To change the order, turn on "
+           "**↕️ Reorder mode** above. Prices refresh every 60 seconds.")
 
 # =====================================================================
 # 8. ROW ACTIONS
 # =====================================================================
+sel = [view.loc[i, "Code"] for i in event.selection.rows]
 if sel:
     first = sel[0]
     st.markdown(f"**Selected:** {', '.join(nm(c) for c in sel)}")
@@ -277,7 +348,6 @@ if sel:
         lists[cur] = [c for c in codes if c not in sel]
         save_lists(lists)
         st.rerun()
-
     others = [n for n in lists if n != cur]
     if others:
         c1, c2 = st.columns([3, 1])
@@ -287,74 +357,7 @@ if sel:
             lists[target].extend(added)
             save_lists(lists)
             st.success(f"Copied {len(added)} stock(s) to {target}.")
-
-    # Ticking a row pre-fills the reorder panel (only when the tick changes)
-    if first != st.session_state.get("wl_last_tick"):
-        st.session_state["wl_last_tick"] = first
-        st.session_state["wl_move_sym"] = first
-
-# =====================================================================
-# 9. REORDER – stays on the same stock, so you can click repeatedly
-# =====================================================================
-st.divider()
-st.markdown("#### ↕️ Reorder stocks")
-
-if sort != "My order":
-    st.info("Set **Sort** to **My order** to reorder stocks.")
-else:
-    if st.session_state.get("wl_move_sym") not in codes:
-        st.session_state["wl_move_sym"] = codes[-1]          # newest stock by default
-
-    def move_to(code, new_pos):
-        lst = lists[cur]
-        lst.remove(code)
-        lst.insert(max(0, min(new_pos, len(lst))), code)
-        save_lists(lists)
-
-    r1, r2 = st.columns([2, 3])
-    mv = r1.selectbox("Stock to move", codes, key="wl_move_sym",
-                      format_func=lambda c: f"{codes.index(c) + 1}. {nm(c)}")
-    pos = codes.index(mv)
-    r2.markdown(f"<br>**{nm(mv)}** is at position **{pos + 1}** of {len(codes)}",
-                unsafe_allow_html=True)
-
-    b = st.columns([1, 1, 1, 1, 2, 1])
-    if b[0].button("⏫ Top", use_container_width=True, disabled=pos == 0):
-        move_to(mv, 0)
-        st.rerun()
-    if b[1].button("⬆ Up", use_container_width=True, disabled=pos == 0):
-        move_to(mv, pos - 1)
-        st.rerun()
-    if b[2].button("⬇ Down", use_container_width=True, disabled=pos == len(codes) - 1):
-        move_to(mv, pos + 1)
-        st.rerun()
-    if b[3].button("⏬ Bottom", use_container_width=True, disabled=pos == len(codes) - 1):
-        move_to(mv, len(codes))
-        st.rerun()
-    new_pos = b[4].number_input("Move to position", 1, len(codes), pos + 1,
-                                label_visibility="collapsed", key=f"np_{cur}_{mv}_{pos}")
-    if b[5].button("Go", use_container_width=True, disabled=new_pos == pos + 1):
-        move_to(mv, int(new_pos) - 1)
-        st.rerun()
-    st.caption("The selected stock stays selected after each move – click ⬆/⬇ as many times "
-               "as needed, or jump with Top / Bottom / position.")
-
-    # ---------- Drag and drop ----------
-    with st.expander("🖱️ Drag and drop to reorder", expanded=False):
-        if not HAS_DRAG:
-            st.caption("Add a line `streamlit-sortables` to requirements.txt (and run "
-                       "`python -m pip install streamlit-sortables` locally) to enable dragging.")
-        else:
-            labels = [f"{nm(c)}  ·  {c}" for c in codes]
-            back = dict(zip(labels, codes))
-            new_labels = sort_items(labels, direction="vertical",
-                                    key=f"drag_{cur}_{len(codes)}_{hash(tuple(codes))}")
-            if new_labels and new_labels != labels:
-                lists[cur] = [back[x] for x in new_labels]
-                save_lists(lists)
-                st.toast("✅ New order saved")
-                st.rerun()
-            st.caption("Drag a stock to its new place – the order is saved as soon as you drop it.")
+    st.session_state["wl_mv"] = first                     # ready if you switch to reorder
 
 st.divider()
 if st.button(f"📊 Scan this group ({cur}) in Scanner"):
@@ -362,7 +365,7 @@ if st.button(f"📊 Scan this group ({cur}) in Scanner"):
     st.switch_page("pages/1_Scanner.py")
 
 # =====================================================================
-# 10. BACKUP / RESTORE
+# 9. BACKUP / RESTORE
 # =====================================================================
 with st.expander("💾 Backup / restore watchlists"):
     c1, c2 = st.columns(2)
