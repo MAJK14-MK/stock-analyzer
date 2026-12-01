@@ -5,24 +5,23 @@ import pandas as pd
 import requests
 import streamlit as st
 import yfinance as yf
+from watchlist_store import load_lists, save_lists, storage_mode
+
+try:
+    from streamlit_sortables import sort_items          # drag-and-drop component
+    HAS_DRAG = True
+except Exception:
+    HAS_DRAG = False
 
 st.set_page_config(page_title="Watchlists", layout="wide")
 
-FILE = "data/watchlists.json"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "*/*"}
 GREEN, RED, GREY = "#16a34a", "#dc2626", "#6b7280"
 NA = (None, None, None, None)
 
-
 # =====================================================================
-# 1. SAVE / LOAD GROUPS  (same file the Scanner uses)
+# 1. GROUPS
 # =====================================================================
-
-#from watchlist_store import load_lists, save_lists
-from watchlist_store import load_lists, save_lists, storage_mode
-
-
-
 if "watchlists" not in st.session_state:
     st.session_state["watchlists"] = load_lists()
 lists = st.session_state["watchlists"]
@@ -61,7 +60,11 @@ def load_master():
 
 
 master = load_master()
-short_name = dict(zip(master["Code"], master["Short"]))   # 500325.BO -> RELIANCE
+short_name = dict(zip(master["Code"], master["Short"]))
+
+
+def nm(code):
+    return short_name.get(code, code.replace(".NS", "").replace(".BO", ""))
 
 
 # =====================================================================
@@ -88,18 +91,14 @@ def fetch(cs):
 
 @st.cache_data(ttl=60, show_spinner=False)
 def quotes(codes):
-    """Returns {code: (LTP, change, change %, source code used)}.
-    If a code has no Yahoo data, tries NAME.BO, then NAME.NS."""
     got = fetch(tuple(codes))
     out = {c: got[c] + (c,) for c in codes if c in got}
-
     alt = {}
     for c in codes:
         if c in out or c.startswith("^"):
             continue
         name = str(short_name.get(c, c.split(".")[0])).strip().upper()
         alt[c] = [x for x in (name + ".BO", name + ".NS") if x != c]
-
     cands = tuple(dict.fromkeys(x for v in alt.values() for x in v))
     got2 = fetch(cands)
     for c, options in alt.items():
@@ -176,20 +175,22 @@ with g4.popover("🗑️ Delete"):
 codes = lists[cur]
 
 # =====================================================================
-# 6. SEARCH & ADD
+# 6. SEARCH & ADD (new stock can be added at top or bottom)
 # =====================================================================
-s1, s2 = st.columns([5, 1])
+s1, s2, s3 = st.columns([5, 1.3, 1])
 pick = s1.selectbox("Search", master["Label"].tolist(), index=None,
                     placeholder="🔍 Search eg: infy, tata steel, hdfc bank, 500325",
                     label_visibility="collapsed")
-if s2.button("＋ Add", type="primary", disabled=pick is None, use_container_width=True):
+where = s2.selectbox("Add at", ["Bottom", "Top"], label_visibility="collapsed")
+if s3.button("＋ Add", type="primary", disabled=pick is None, use_container_width=True):
     code = master.loc[master["Label"] == pick, "Code"].iloc[0]
     if code in codes:
-        st.toast(f"{short_name.get(code, code)} is already in {cur}")
+        st.toast(f"{nm(code)} is already in {cur}")
     else:
-        codes.append(code)
+        codes.insert(0, code) if where == "Top" else codes.append(code)
         save_lists(lists)
-        st.toast(f"Added {short_name.get(code, code)} to {cur}")
+        st.session_state["wl_move_sym"] = code          # ready to reposition straight away
+        st.toast(f"Added {nm(code)} to {cur} ({where.lower()})")
         st.rerun()
 
 last = st.session_state.get("selected_symbol")
@@ -211,15 +212,13 @@ if not codes:
 
 q = quotes(tuple(codes))
 rows = []
-for c in codes:
+for pos, c in enumerate(codes, 1):
     ltp, chg, pct, src = q.get(c, NA)
     exch = "BSE" if c.endswith(".BO") else ("INDEX" if c.startswith("^") else "NSE")
     if src and src != c:
         exch += " (via NSE)" if src.endswith(".NS") else " (via name)"
     rows.append({
-        "Code": c,
-        "Symbol": short_name.get(c, c.replace(".NS", "").replace(".BO", "")),
-        "Exch": exch,
+        "#": pos, "Code": c, "Symbol": nm(c), "Exch": exch,
         "Chg": float("nan") if chg is None else chg,
         "Chg %": float("nan") if pct is None else pct,
         "": "" if chg is None else ("▲" if chg >= 0 else "▼"),
@@ -255,38 +254,26 @@ styled = (shown.style.apply(color_row, axis=1)
 
 event = st.dataframe(styled, hide_index=True, use_container_width=True,
                      height=min(38 + 35 * len(view), 700),
-                     on_select="rerun", selection_mode="multi-row")
+                     on_select="rerun", selection_mode="multi-row", key=f"tbl_{cur}")
 st.caption("Tick one or more rows to act on them. Prices refresh every 60 seconds "
            "(Yahoo data may be delayed). '—' = no Yahoo data for this stock.")
+
+sel = [view.loc[i, "Code"] for i in event.selection.rows]
 
 # =====================================================================
 # 8. ROW ACTIONS
 # =====================================================================
-sel = [view.loc[i, "Code"] for i in event.selection.rows]
 if sel:
     first = sel[0]
-    st.markdown(f"**Selected:** {', '.join(short_name.get(c, c) for c in sel)}")
-    a1, a2, a3, a4, a5 = st.columns(5)
-    if a1.button("📈 Analyzer"):
+    st.markdown(f"**Selected:** {', '.join(nm(c) for c in sel)}")
+    a1, a2, a3 = st.columns(3)
+    if a1.button("📈 Analyzer", use_container_width=True):
         st.session_state["selected_symbol"] = first
         st.switch_page("app.py")
-    if a2.button("🏦 Fundamentals"):
+    if a2.button("🏦 Fundamentals", use_container_width=True):
         st.session_state["selected_symbol"] = first
         st.switch_page("pages/3_Fundamentals.py")
-    in_order = sort == "My order" and len(sel) == 1
-    if a3.button("⬆ Move up", disabled=not in_order):
-        i = codes.index(first)
-        if i > 0:
-            codes[i - 1], codes[i] = codes[i], codes[i - 1]
-            save_lists(lists)
-            st.rerun()
-    if a4.button("⬇ Move down", disabled=not in_order):
-        i = codes.index(first)
-        if i < len(codes) - 1:
-            codes[i + 1], codes[i] = codes[i], codes[i + 1]
-            save_lists(lists)
-            st.rerun()
-    if a5.button(f"🗑️ Remove ({len(sel)})"):
+    if a3.button(f"🗑️ Remove ({len(sel)})", use_container_width=True):
         lists[cur] = [c for c in codes if c not in sel]
         save_lists(lists)
         st.rerun()
@@ -295,11 +282,79 @@ if sel:
     if others:
         c1, c2 = st.columns([3, 1])
         target = c1.selectbox("Copy selected to group", others)
-        if c2.button("📋 Copy"):
+        if c2.button("📋 Copy", use_container_width=True):
             added = [c for c in sel if c not in lists[target]]
             lists[target].extend(added)
             save_lists(lists)
             st.success(f"Copied {len(added)} stock(s) to {target}.")
+
+    # Ticking a row pre-fills the reorder panel (only when the tick changes)
+    if first != st.session_state.get("wl_last_tick"):
+        st.session_state["wl_last_tick"] = first
+        st.session_state["wl_move_sym"] = first
+
+# =====================================================================
+# 9. REORDER – stays on the same stock, so you can click repeatedly
+# =====================================================================
+st.divider()
+st.markdown("#### ↕️ Reorder stocks")
+
+if sort != "My order":
+    st.info("Set **Sort** to **My order** to reorder stocks.")
+else:
+    if st.session_state.get("wl_move_sym") not in codes:
+        st.session_state["wl_move_sym"] = codes[-1]          # newest stock by default
+
+    def move_to(code, new_pos):
+        lst = lists[cur]
+        lst.remove(code)
+        lst.insert(max(0, min(new_pos, len(lst))), code)
+        save_lists(lists)
+
+    r1, r2 = st.columns([2, 3])
+    mv = r1.selectbox("Stock to move", codes, key="wl_move_sym",
+                      format_func=lambda c: f"{codes.index(c) + 1}. {nm(c)}")
+    pos = codes.index(mv)
+    r2.markdown(f"<br>**{nm(mv)}** is at position **{pos + 1}** of {len(codes)}",
+                unsafe_allow_html=True)
+
+    b = st.columns([1, 1, 1, 1, 2, 1])
+    if b[0].button("⏫ Top", use_container_width=True, disabled=pos == 0):
+        move_to(mv, 0)
+        st.rerun()
+    if b[1].button("⬆ Up", use_container_width=True, disabled=pos == 0):
+        move_to(mv, pos - 1)
+        st.rerun()
+    if b[2].button("⬇ Down", use_container_width=True, disabled=pos == len(codes) - 1):
+        move_to(mv, pos + 1)
+        st.rerun()
+    if b[3].button("⏬ Bottom", use_container_width=True, disabled=pos == len(codes) - 1):
+        move_to(mv, len(codes))
+        st.rerun()
+    new_pos = b[4].number_input("Move to position", 1, len(codes), pos + 1,
+                                label_visibility="collapsed", key=f"np_{cur}_{mv}_{pos}")
+    if b[5].button("Go", use_container_width=True, disabled=new_pos == pos + 1):
+        move_to(mv, int(new_pos) - 1)
+        st.rerun()
+    st.caption("The selected stock stays selected after each move – click ⬆/⬇ as many times "
+               "as needed, or jump with Top / Bottom / position.")
+
+    # ---------- Drag and drop ----------
+    with st.expander("🖱️ Drag and drop to reorder", expanded=False):
+        if not HAS_DRAG:
+            st.caption("Add a line `streamlit-sortables` to requirements.txt (and run "
+                       "`python -m pip install streamlit-sortables` locally) to enable dragging.")
+        else:
+            labels = [f"{nm(c)}  ·  {c}" for c in codes]
+            back = dict(zip(labels, codes))
+            new_labels = sort_items(labels, direction="vertical",
+                                    key=f"drag_{cur}_{len(codes)}_{hash(tuple(codes))}")
+            if new_labels and new_labels != labels:
+                lists[cur] = [back[x] for x in new_labels]
+                save_lists(lists)
+                st.toast("✅ New order saved")
+                st.rerun()
+            st.caption("Drag a stock to its new place – the order is saved as soon as you drop it.")
 
 st.divider()
 if st.button(f"📊 Scan this group ({cur}) in Scanner"):
@@ -307,13 +362,13 @@ if st.button(f"📊 Scan this group ({cur}) in Scanner"):
     st.switch_page("pages/1_Scanner.py")
 
 # =====================================================================
-# 9. BACKUP / RESTORE
+# 10. BACKUP / RESTORE
 # =====================================================================
 with st.expander("💾 Backup / restore watchlists"):
-    b1, b2 = st.columns(2)
-    b1.download_button("⬇ Download backup (JSON)", json.dumps(lists, indent=2),
+    c1, c2 = st.columns(2)
+    c1.download_button("⬇ Download backup (JSON)", json.dumps(lists, indent=2),
                        "watchlists.json", "application/json")
-    up = b2.file_uploader("⬆ Restore from backup", type="json")
+    up = c2.file_uploader("⬆ Restore from backup", type="json")
     if up is not None and st.button("Restore"):
         st.session_state["watchlists"] = json.load(up)
         save_lists(st.session_state["watchlists"])
