@@ -153,18 +153,25 @@ with g2.popover("＋ New group"):
             st.error("Enter a new, unique name.")
 
 with g3.popover("✏️ Rename"):
-    ren = st.text_input("New name", value=cur, key="ren_grp")
-    if st.button("Save name", key="save_ren"):
+    st.caption(f"Renaming group: **{cur}**")
+    # A separate box per group, so it always shows the selected group's name
+    ren = st.text_input("New name", value=cur, key=f"ren_grp_{cur}")
+    if st.button("Save name", key=f"save_ren_{cur}"):
         r = ren.strip()
-        if r and r not in lists:
+        if not r or r == cur:
+            st.warning("Type a new name first.")
+        elif r in lists:
+            st.error(f"A group called '{r}' already exists.")
+        else:
             st.session_state["watchlists"] = {(r if k == cur else k): v for k, v in lists.items()}
             save_lists(st.session_state["watchlists"])
             st.session_state["wl_group"] = r
+            st.toast(f"Renamed '{cur}' to '{r}'")
             st.rerun()
 
 with g4.popover("🗑️ Delete"):
     st.write(f"Delete group **{cur}**?")
-    if st.button("Yes, delete", key="del_grp", disabled=len(lists) == 1):
+    if st.button("Yes, delete", key=f"del_grp_{cur}", disabled=len(lists) == 1):
         del lists[cur]
         save_lists(lists)
         st.session_state["wl_group"] = None
@@ -239,10 +246,9 @@ if reorder:
                 "**⬆ Up / ⬇ Down** repeatedly. (Drag-and-drop needs `streamlit-sortables` "
                 "in requirements.txt.)")
 
-        # remembered choice (our own state, not tied to a widget key)
         chosen = st.session_state.get("wl_mv")
         if chosen not in codes:
-            chosen = codes[-1]                           # newest stock by default
+            chosen = codes[-1]
         pos = codes.index(chosen)
 
         m1, m2 = st.columns([3, 2])
@@ -261,7 +267,7 @@ if reorder:
             lst.remove(chosen)
             lst.insert(max(0, min(new_pos, len(lst))), chosen)
             save_lists(lists)
-            st.session_state["wl_mv"] = chosen           # keep it selected
+            st.session_state["wl_mv"] = chosen
             st.rerun()
 
         b = st.columns(6)
@@ -279,7 +285,6 @@ if reorder:
         if b[5].button("Move to #", use_container_width=True, disabled=target == pos + 1):
             move_to(int(target) - 1)
 
-        # current order, with the chosen stock highlighted
         order = pd.DataFrame({"#": range(1, len(codes) + 1),
                               "Symbol": [("👉 " if c == chosen else "") + nm(c) for c in codes]})
         st.dataframe(order, hide_index=True, use_container_width=True,
@@ -357,7 +362,7 @@ if sel:
             lists[target].extend(added)
             save_lists(lists)
             st.success(f"Copied {len(added)} stock(s) to {target}.")
-    st.session_state["wl_mv"] = first                     # ready if you switch to reorder
+    st.session_state["wl_mv"] = first
 
 st.divider()
 if st.button(f"📊 Scan this group ({cur}) in Scanner"):
