@@ -49,61 +49,84 @@ def series_for(data, code):
 
 
 def evaluate(p, d):
-    """Same plan as Opportunities: enter inside the range, half at T1 (stop moves to
-    entry), rest at T2, stop-loss, time limit."""
+    """Same plan as Opportunities: buy only INSIDE the entry range, half at T1
+    (stop then moves to entry), rest at T2, stop-loss, time limit."""
     out = {"Status": "⏳ Waiting", "Entry date": None, "Entry ₹": None, "Exit date": None,
-           "Exit ₹": None, "Result %": None, "Days": None, "Last ₹": None}
+           "Exit ₹": None, "Result %": None, "Days": None, "Price now ₹": None,
+           "Since exit %": None, "Note": "Picked today – result after next trading day"}
     if d is None:
-        out["Status"] = "❔ No data"
+        out.update({"Status": "❔ No data", "Note": "Yahoo has no prices for this code"})
         return out
     after = d[d.index > pd.Timestamp(p["Pick date"])]
     if after.empty:
         return out
-    out["Last ₹"] = round(float(after["Close"].iloc[-1]), 2)
+    now = float(after["Close"].iloc[-1])
+    out["Price now ₹"] = round(now, 2)
     cat = p["Horizon"]
-    _, hi_r = parse_range(p["Entry range ₹"])
+    lo_r, hi_r = parse_range(p["Entry range ₹"])
     stop, t1, t2 = float(p["Stop ₹"]), float(p["T1 ₹"]), float(p["T2 ₹"])
 
-    e, ep = None, None
+    # ---------- Entry: only inside the range ----------
+    e, ep, why_not = None, None, ""
     for k in range(min(ENTRY_DAYS.get(cat, 1), len(after))):
-        o, lo = float(after["Open"].iloc[k]), float(after["Low"].iloc[k])
-        if hi_r is None or o <= hi_r:
+        o = float(after["Open"].iloc[k])
+        h = float(after["High"].iloc[k])
+        l = float(after["Low"].iloc[k])
+        if lo_r is None:                                   # old picks without a range
             e, ep = k, o
             break
-        if lo <= hi_r:
+        if lo_r <= o <= hi_r:                              # opened inside range
+            e, ep = k, o
+            break
+        if o > hi_r and l <= hi_r:                         # opened above, dipped into range
             e, ep = k, hi_r
             break
+        if o < lo_r and h >= lo_r:                         # opened below, recovered into range
+            e, ep = k, lo_r
+            break
+        why_not = "gapped above range" if o > hi_r else "fell below range"
     if e is None:
         if len(after) >= ENTRY_DAYS.get(cat, 1):
-            out["Status"] = "⛔ Not entered (gapped above range)"
+            out.update({"Status": f"⛔ Not entered ({why_not or 'outside range'})",
+                        "Note": f"Price never traded inside {p['Entry range ₹']}"})
+        else:
+            out["Note"] = "Waiting for price to trade inside the entry range"
         return out
     if ep <= stop:
-        out["Status"] = "⛔ Not entered (opened below stop)"
+        out.update({"Status": "⛔ Not entered (at/below stop)", "Note": "Price was at the stop"})
         return out
 
     out["Entry date"], out["Entry ₹"] = after.index[e].date(), round(ep, 2)
-    stop_cur, rem, t1_hit, realized, status = stop, 1.0, False, 0.0, None
+    stop_cur, rem, t1_hit, realized, status, note = stop, 1.0, False, 0.0, None, ""
     last = min(e + MAX_HOLD.get(cat, 20) - 1, len(after) - 1)
     x = e
     for x in range(e, last + 1):
         ox = float(after["Open"].iloc[x])
         hx = float(after["High"].iloc[x])
         lx = float(after["Low"].iloc[x])
+        day = after.index[x].date()
         if x > e and ox <= stop_cur:
             realized += rem * ox
-            rem, status = 0.0, ("🟡 T1 then stopped at entry" if t1_hit else "🔴 Stopped out")
+            rem = 0.0
+            status = "🟡 T1 then stopped at entry" if t1_hit else "🔴 Stopped out (gap down)"
+            note = f"Opened at {ox:,.2f}, below stop {stop_cur:,.2f}, on {day}"
             break
         if lx <= stop_cur:
             realized += rem * stop_cur
-            rem, status = 0.0, ("🟡 T1 then stopped at entry" if t1_hit else "🔴 Stopped out")
+            rem = 0.0
+            status = "🟡 T1 then stopped at entry" if t1_hit else "🔴 Stopped out"
+            note = f"Day low {lx:,.2f} touched stop {stop_cur:,.2f} on {day}"
             break
         if (not t1_hit) and hx >= t1:
             realized += 0.5 * t1
             rem, t1_hit = 0.5, True
             stop_cur = max(stop_cur, ep)
+            note = f"T1 {t1:,.2f} hit on {day}; stop moved to entry"
         if hx >= t2:
             realized += rem * t2
-            rem, status = 0.0, "🟢 Hit T2"
+            rem = 0.0
+            status = "🟢 Hit T2"
+            note = f"Day high {hx:,.2f} reached T2 {t2:,.2f} on {day}"
             break
 
     days = x - e + 1
@@ -111,15 +134,19 @@ def evaluate(p, d):
         if days >= MAX_HOLD.get(cat, 20):
             realized += rem * float(after["Close"].iloc[x])
             status = "🟢 T1 then time exit" if t1_hit else "⚪ Time exit"
+            note = f"Holding limit of {MAX_HOLD.get(cat)} days reached"
         else:
-            cur = float(after["Close"].iloc[-1])
-            unreal = ((realized + rem * cur) - ep) / ep * 100
+            unreal = ((realized + rem * now) - ep) / ep * 100
             out.update({"Status": "🔵 Open (T1 hit)" if t1_hit else "🔵 Open",
-                        "Result %": round(unreal, 2), "Days": days})
+                        "Result %": round(unreal, 2), "Days": days,
+                        "Note": note or f"Running – stop {stop_cur:,.2f}, T2 {t2:,.2f}"})
             return out
+    exit_px = realized
     out.update({"Status": status, "Exit date": after.index[x].date(),
-                "Exit ₹": round(realized, 2),
-                "Result %": round((realized - ep) / ep * 100, 2), "Days": days})
+                "Exit ₹": round(exit_px, 2),
+                "Result %": round((exit_px - ep) / ep * 100, 2), "Days": days,
+                "Since exit %": round((now / exit_px - 1) * 100, 2) if exit_px else None,
+                "Note": note})
     return out
 
 
@@ -180,7 +207,7 @@ with st.container(border=True):
     a.markdown(f"**{len(files)}** days saved · **{len(f)}** picks in view · "
                f"{d_from} → {d_to}")
     a.caption("Outcomes update automatically on opening (prices refreshed every 3 hours). "
-              "Tracking uses the plan saved on the pick day – no hindsight.")
+              "A stop counts as hit if the day's LOW touches it, as a real stop-loss order would.")
     if b.button("🔄 Refresh prices now", use_container_width=True):
         prices.clear()
         st.rerun()
@@ -206,9 +233,7 @@ waiting = T[T["Status"].astype(str).str.startswith("⏳")]
 entered = pd.concat([closed, opened])
 
 if len(waiting) == len(T):
-    st.info(f"All {len(T)} picks are **⏳ Waiting** – they were picked on {d_to}, so results "
-            "start after the next trading day. Come back in a day or two; outcomes will "
-            "appear here automatically.")
+    st.info(f"All {len(T)} picks are **⏳ Waiting** – results start after the next trading day.")
 
 # =====================================================================
 # 4. SUMMARY
@@ -221,16 +246,23 @@ k[2].metric("Closed", s["Trades"])
 k[3].metric("Win rate", "—" if s["Win rate %"] is None else f"{s['Win rate %']:.0f}%")
 k[4].metric("Avg / closed trade", "—" if s["Avg %"] is None else f"{s['Avg %']:+.2f}%")
 k[5].metric("Open now", len(opened))
-st.caption("Results are % per trade before charges (about 0.25–0.35% round-trip for delivery).")
+st.caption("Result % = profit/loss of the trade at its exit price, before charges "
+           "(≈ 0.25–0.35% per delivery trade). 'Price now' is today's price – for closed "
+           "trades it is AFTER the exit and does not change the result.")
 
 if 0 < s["Trades"] < 30:
     st.info(f"Only {s['Trades']} closed trades so far – judge the rules after about "
             "50–100 closed trades.")
 
-COLS = ["Pick date", "Horizon", "Symbol", "Validated", "Strength", "Status", "Entry date",
-        "Entry ₹", "Stop ₹", "T1 ₹", "T2 ₹", "Exit date", "Exit ₹", "Last ₹", "Result %", "Days"]
+COLS = ["Pick date", "Horizon", "Symbol", "Validated", "Strength", "Status", "Entry range ₹",
+        "Entry date", "Entry ₹", "Stop ₹", "T1 ₹", "T2 ₹", "Exit date", "Exit ₹",
+        "Result %", "Days", "Price now ₹", "Since exit %", "Note"]
 CFG = {"Result %": st.column_config.NumberColumn(format="%+.2f%%"),
-       "Strength": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d")}
+       "Since exit %": st.column_config.NumberColumn(
+           format="%+.2f%%", help="How the price moved after the trade was closed"),
+       "Price now ₹": st.column_config.NumberColumn(help="Latest price – after any exit"),
+       "Strength": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d"),
+       "Note": st.column_config.TextColumn(width="large")}
 
 t1, t2, t3, t4 = st.tabs(["📋 All picks", "🔵 Open trades", "📊 Scorecard", "📈 Equity"])
 
@@ -261,8 +293,11 @@ with t3:
         st.markdown("**Closed trades by horizon – Proven vs not proven**")
         st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True,
                      column_config={"Avg %": st.column_config.NumberColumn(format="%+.2f%%")})
-        st.caption("Key question: do ✅ Proven picks beat the rest? If yes over 50+ trades, "
-                   "trade only Proven picks.")
+        stopped_rec = closed[closed["Status"].astype(str).str.startswith("🔴")
+                             & (closed["Since exit %"] > 2)]
+        if len(stopped_rec):
+            st.caption(f"ℹ️ {len(stopped_rec)} stopped trades later recovered by more than 2%. "
+                       "If this keeps happening, the stops may be too tight for those stocks.")
     c1, c2 = st.columns(2)
     with c1:
         st.markdown("**How picks ended**")
@@ -277,7 +312,6 @@ with t3:
             er = decided.groupby("Horizon")["Status"].apply(
                 lambda s_: round((~s_.astype(str).str.startswith("⛔")).mean() * 100, 1))
             st.dataframe(er.rename("% entered").to_frame(), use_container_width=True)
-            st.caption("Low entry rate = most picks gap up next morning.")
 
 with t4:
     if closed.empty:
