@@ -150,7 +150,7 @@ if ref.button("🔄", help="Refresh prices", use_container_width=True):
     history.clear()
     st.rerun()
 
-left, right = st.columns([1.05, 2.3], gap="medium")
+left, right = st.columns([1.3, 2.3], gap="small")
 
 # =====================================================================
 # 3. LEFT – WATCHLIST
@@ -290,7 +290,7 @@ with left:
         for c in codes:
             ltp, chg, pct, src = q.get(c, NA)
             rows.append({"Code": c,
-                         "Symbol": nm(c) + ("  ·BSE" if c.endswith(".BO") else ""),
+                         "Symbol": nm(c) + (" ·B" if c.endswith(".BO") else ""),
                          "Chg": float("nan") if chg is None else chg,
                          "Chg %": float("nan") if pct is None else pct,
                          "LTP": float("nan") if ltp is None else ltp})
@@ -323,10 +323,10 @@ with left:
             styled, hide_index=True, use_container_width=True,
             height=min(38 + 35 * len(view), 560),
             on_select="rerun", selection_mode="single-row", key=f"wl_tbl_{cur}_{sort}",
-            column_config={"Symbol": st.column_config.TextColumn(width="medium"),
-                           "Chg": st.column_config.Column(width="small"),
-                           "Chg %": st.column_config.Column(width="small"),
-                           "LTP": st.column_config.Column(width="small")})
+            column_config={"Symbol": st.column_config.TextColumn("Symbol", width=105),
+                           "Chg": st.column_config.Column("Chg", width=62),
+                           "Chg %": st.column_config.Column("%", width=62),
+                           "LTP": st.column_config.Column("LTP", width=78)})
         if ev.selection.rows:
             picked = view.loc[ev.selection.rows[0], "Code"]
             if picked != sel:
