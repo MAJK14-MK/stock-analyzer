@@ -54,7 +54,7 @@ def load_bse():
 
 def send_to_analyzer(code):
     st.session_state["selected_symbol"] = code
-    st.switch_page("app.py")
+    st.switch_page("analyzer.py")
 
 
 tab1, tab2 = st.tabs(["📋 Master list search", "🌐 Live Yahoo search"])

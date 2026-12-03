@@ -320,7 +320,7 @@ for i, tab in enumerate(tabs):
             sel = v.iloc[ev.selection.rows[0]]
             if st.button(f"📈 Open {sel['Symbol']} in Analyzer", key=f"open_{i}"):
                 st.session_state["selected_symbol"] = sel["Code"]
-                st.switch_page("app.py")
+                st.switch_page("analyzer.py")
 
 
 # =====================================================================
