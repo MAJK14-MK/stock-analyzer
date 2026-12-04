@@ -135,6 +135,7 @@
     "IRCON.NS",
     "ITI.NS",
     "IRCTC.NS",
-    "RVNL.NS"
+    "RVNL.NS",
+    "GRSE.NS"
   ]
 }
