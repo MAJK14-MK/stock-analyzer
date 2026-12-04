@@ -121,5 +121,7 @@
     "PRICOLLTD.NS",
     "JBMA.NS"
   ],
-  "Defence & Pub sec": []
+  "Defence & Pub sec": [
+    "BEL.NS"
+  ]
 }
