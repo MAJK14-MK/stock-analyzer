@@ -140,5 +140,7 @@
     "GESHIP.NS",
     "COCHINSHIP.NS"
   ],
-  "Chemical & Pharma LifeScience": []
+  "Chemical & Pharma LifeScience": [
+    "ARTEMISMED.NS"
+  ]
 }
