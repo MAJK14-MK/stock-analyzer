@@ -141,6 +141,7 @@
     "COCHINSHIP.NS"
   ],
   "Chemical & Pharma LifeScience": [
-    "ARTEMISMED.NS"
+    "ARTEMISMED.NS",
+    "ASTERDM.NS"
   ]
 }
